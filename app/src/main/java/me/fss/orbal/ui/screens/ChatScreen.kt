@@ -8,6 +8,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -212,6 +213,9 @@ fun ChatScreen(
     var wasNearBottomRef by remember { mutableStateOf(true) }
     var userScrolledDuringGeneration by remember { mutableStateOf(false) }
     var isAutoScrolling by remember { mutableStateOf(false) }
+    var wasGenerating by remember { mutableStateOf(false) }
+    var lastAutoScrollMs by remember { mutableStateOf(0L) }
+    var generationStartMessageCount by remember { mutableStateOf(0) }
     val isNearBottom by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -220,7 +224,7 @@ fun ChatScreen(
             if (layout.viewportEndOffset == 0) return@derivedStateOf true
             if (!listState.canScrollForward) return@derivedStateOf true
             val lastItem = layout.visibleItemsInfo.find { it.index == total - 1 }
-                ?: return@derivedStateOf wasNearBottomRef
+                ?: return@derivedStateOf false
             val distFromBottom = (lastItem.offset + lastItem.size) - layout.viewportEndOffset
             distFromBottom < 120
         }
@@ -234,12 +238,14 @@ fun ChatScreen(
         try { listState.animateScrollToItem(total - 1) } catch (_: Exception) {}
         try { listState.scroll { scrollBy(8000f) } } catch (_: Exception) {}
         isAutoScrolling = false
+        lastAutoScrollMs = System.currentTimeMillis()
         kotlinx.coroutines.delay(40)
         if (listState.canScrollForward) {
             isAutoScrolling = true
             try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
             try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
             isAutoScrolling = false
+            lastAutoScrollMs = System.currentTimeMillis()
             kotlinx.coroutines.delay(30)
         }
     }
@@ -255,12 +261,14 @@ fun ChatScreen(
         try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
         try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
         isAutoScrolling = false
+        lastAutoScrollMs = System.currentTimeMillis()
         kotlinx.coroutines.delay(35)
         if (listState.canScrollForward) {
             isAutoScrolling = true
             try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
             try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
             isAutoScrolling = false
+            lastAutoScrollMs = System.currentTimeMillis()
             kotlinx.coroutines.delay(20)
         }
         kotlinx.coroutines.delay(10)
@@ -283,47 +291,142 @@ fun ChatScreen(
         }
     }
 
-    // Reset userScrolled at generation start and pin if we were at bottom.
+    // Generation lifecycle: pin at start + robust pin at end (handles IME resize + DB race).
+    // Also eliminates visible snap: immediate pin hides streaming->bubble swap, then robust retries after Room.
     LaunchedEffect(uiState.isGenerating) {
         if (uiState.isGenerating) {
+            wasGenerating = true
+            generationStartMessageCount = uiState.messages.size
             userScrolledDuringGeneration = false
             wasNearBottomRef = wasNearBottomBeforeSend
+            Log.i("ScrollFix", "GEN START wasNear=$wasNearBottomBeforeSend tot=${listState.layoutInfo.totalItemsCount} msgs=${uiState.messages.size} startCount=$generationStartMessageCount")
             if (wasNearBottomBeforeSend) {
                 kotlinx.coroutines.delay(60)
                 val total = listState.layoutInfo.totalItemsCount
                 if (total > 0) {
                     try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
                     try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
+                    lastAutoScrollMs = System.currentTimeMillis()
+                    Log.i("ScrollFix", "GEN START pin tot=$total cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset}")
                 }
+            }
+        } else if (wasGenerating) {
+            wasGenerating = false
+            Log.i("ScrollFix", "GEN END wasNear=$wasNearBottomBeforeSend usr=$userScrolledDuringGeneration tot=${listState.layoutInfo.totalItemsCount} msgs=${uiState.messages.size} startCount=$generationStartMessageCount cFwd=${listState.canScrollForward}")
+            // Generation just ended — robust end pin. Race: messages.size may have emitted
+            // while isGenerating still true and bailed; IME adjustResize animation ~250ms.
+            if (wasNearBottomBeforeSend && !userScrolledDuringGeneration) {
+                // Immediate pin hides the streaming item removal snap (user prompt flash)
+                try {
+                    val total0 = listState.layoutInfo.totalItemsCount
+                    Log.i("ScrollFix", "GEN END immediate pin total0=$total0 cFwd=${listState.canScrollForward}")
+                    if (total0 > 0) {
+                        isAutoScrolling = true
+                        try { listState.scrollToItem(total0 - 1) } catch (e: Exception) { Log.w("ScrollFix", "immediate scrollToItem failed $e") }
+                        try { listState.scroll { scrollBy(12000f) } } catch (e: Exception) { Log.w("ScrollFix", "immediate scrollBy failed $e") }
+                        isAutoScrolling = false
+                        lastAutoScrollMs = System.currentTimeMillis()
+                        Log.i("ScrollFix", "GEN END immediate done cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset}")
+                    }
+                } catch (e: Exception) { isAutoScrolling = false; Log.w("ScrollFix", "immediate exception $e") }
+                // Wait for Room Flow to emit new assistant message (assistant adds 1)
+                var waitAttempts = 0
+                while (uiState.messages.size <= generationStartMessageCount && waitAttempts < 12) {
+                    Log.i("ScrollFix", "GEN END waiting for DB msgs=${uiState.messages.size} <= start $generationStartMessageCount attempt $waitAttempts")
+                    kotlinx.coroutines.delay(60)
+                    try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
+                    waitAttempts++
+                }
+                Log.i("ScrollFix", "GEN END DB wait done msgs=${uiState.messages.size} tot=${listState.layoutInfo.totalItemsCount} cFwd=${listState.canScrollForward}")
+                // Ensure layout measured after streaming item -> bubble swap + IME settle (minimal delay to hide snap)
+                kotlinx.coroutines.delay(50)
+                try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
+                // 5 attempts always (don't break early) to handle late height growth from long assistant message
+                for (attempt in 0..4) {
+                    val total = listState.layoutInfo.totalItemsCount
+                    Log.i("ScrollFix", "GEN END attempt $attempt tot=$total cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset} isNear=$isNearBottom")
+                    if (total > 0) {
+                        // Direct instant pin without extra debounce for snap-hide
+                        isAutoScrolling = true
+                        try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
+                        try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
+                        isAutoScrolling = false
+                        lastAutoScrollMs = System.currentTimeMillis()
+                    }
+                    Log.i("ScrollFix", "GEN END after scroll attempt $attempt cFwd=${listState.canScrollForward} distCheck isNear=$isNearBottom")
+                    kotlinx.coroutines.delay(60)
+                    try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
+                }
+                // Final guard if still not at true bottom
+                if (listState.canScrollForward) {
+                    Log.w("ScrollFix", "GEN END still canScrollForward after loops tot=${listState.layoutInfo.totalItemsCount} cFwd=${listState.canScrollForward}")
+                    val total = listState.layoutInfo.totalItemsCount
+                    if (total > 0) {
+                        isAutoScrolling = true
+                        try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
+                        try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
+                        isAutoScrolling = false
+                        lastAutoScrollMs = System.currentTimeMillis()
+                        kotlinx.coroutines.delay(40)
+                        // one more check
+                        if (listState.canScrollForward) {
+                            try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
+                            Log.w("ScrollFix", "GEN END final still cFwd=${listState.canScrollForward}")
+                        } else {
+                            Log.i("ScrollFix", "GEN END final success cFwd false")
+                        }
+                    }
+                } else {
+                    Log.i("ScrollFix", "GEN END success no need final guard")
+                }
+            } else {
+                Log.i("ScrollFix", "GEN END skipped pin wasNear=$wasNearBottomBeforeSend usr=$userScrolledDuringGeneration")
             }
         }
     }
 
     // Pin on new user messages only (not during streaming — per-token handles that).
+    // Only for user role to avoid fighting with generation-end pin for assistant.
     LaunchedEffect(uiState.messages.size) {
         if (uiState.isGenerating) return@LaunchedEffect
-        val wasNearBottom = wasNearBottomBeforeSend
-        if (uiState.messages.isNotEmpty() && wasNearBottom) {
+        if (uiState.messages.isEmpty()) return@LaunchedEffect
+        val lastRole = uiState.messages.lastOrNull()?.message?.role
+        if (lastRole != "user") return@LaunchedEffect
+        val wasNearBottom = wasNearBottomBeforeSend || !userScrolledDuringGeneration
+        Log.i("ScrollFix", "MSG SIZE pin check lastRole=$lastRole wasNear=$wasNearBottom tot=${listState.layoutInfo.totalItemsCount} isNear=$isNearBottom")
+        if (wasNearBottom) {
             kotlinx.coroutines.delay(80)
             val total = listState.layoutInfo.totalItemsCount
             if (total > 0) {
+                isAutoScrolling = true
                 try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
+                try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
+                isAutoScrolling = false
+                lastAutoScrollMs = System.currentTimeMillis()
                 kotlinx.coroutines.delay(30)
                 if (listState.canScrollForward) {
+                    isAutoScrolling = true
                     try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                    try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
+                    try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
+                    isAutoScrolling = false
+                    lastAutoScrollMs = System.currentTimeMillis()
                 }
+                Log.i("ScrollFix", "MSG SIZE pin done cFwd=${listState.canScrollForward}")
             }
+        } else {
+            Log.i("ScrollFix", "MSG SIZE pin skipped wasNear false")
         }
     }
 
-    // Detect user drag during generation — simple gate with isAutoScrolling, robust to settling.
+    // Detect user drag during generation — ignore programmatic scroll + settle (150ms debounce) and only when off-bottom.
     LaunchedEffect(listState, uiState.isGenerating) {
         androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }
             .collect { scrolling ->
-                if (scrolling && uiState.isGenerating && !isAutoScrolling) {
-                    userScrolledDuringGeneration = true
+                if (scrolling && uiState.isGenerating && !isAutoScrolling && !isNearBottom) {
+                    val sinceAuto = System.currentTimeMillis() - lastAutoScrollMs
+                    if (sinceAuto > 150) {
+                        userScrolledDuringGeneration = true
+                    }
                 }
             }
     }
@@ -558,7 +661,6 @@ fun ChatScreen(
                 val displayMessages = if (searchQuery.isBlank()) uiState.messages
                     else uiState.messages.filter { it.message.content.contains(searchQuery, ignoreCase = true) }
 
-                // DEBUG overlay for scroll
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -614,6 +716,7 @@ fun ChatScreen(
                     items(displayMessages, key = { it.message.id }) { mwa ->
                         val message = mwa.message
                         MessageBubble(
+                            modifier = Modifier.animateItem(),
                             content = message.content,
                             isUser = message.role == "user",
                             attachments = mwa.attachments,
@@ -630,20 +733,22 @@ fun ChatScreen(
                             onStopSpeaking = { viewModel.stopSpeaking() },
                             isSpeaking = uiState.speakingMessageId == message.id,
                             onRegenerate = if (message.role == "assistant" && !uiState.isGenerating) {
-                                { wasNearBottomBeforeSend = isNearBottom; viewModel.regenerateFromMessage(message.id) }
+                                { wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration; viewModel.regenerateFromMessage(message.id) }
                             } else null,
                         )
                     }
 
                     if (uiState.isGenerating) {
                         item(key = "streaming") {
-                            if (uiState.partialResponse.isNotEmpty() || uiState.partialReasoning.isNotEmpty()) {
-                                StreamingMessage(
-                                    partialResponse = uiState.partialResponse,
-                                    partialReasoning = uiState.partialReasoning
-                                )
-                            } else {
-                                LoadingIndicator()
+                            Box(modifier = Modifier.animateItem()) {
+                                if (uiState.partialResponse.isNotEmpty() || uiState.partialReasoning.isNotEmpty()) {
+                                    StreamingMessage(
+                                        partialResponse = uiState.partialResponse,
+                                        partialReasoning = uiState.partialReasoning
+                                    )
+                                } else {
+                                    LoadingIndicator()
+                                }
                             }
                         }
                     }
@@ -730,7 +835,7 @@ fun ChatScreen(
                             scope.launch { snackbarHostState.showSnackbar("Compacting — please wait before sending") }
                             return@InputBar
                         }
-                        wasNearBottomBeforeSend = isNearBottom
+                        wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration
                         viewModel.sendMessageWithImages(inputText, pendingImages)
                         inputText = ""
                         pendingImages = emptyList()
@@ -855,7 +960,7 @@ fun ChatScreen(
                     }
                     TextButton(
                         onClick = {
-                            wasNearBottomBeforeSend = isNearBottom
+                            wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration
                             viewModel.regenerateFromMessage(msg.id)
                             actionMessage = null
                         },
