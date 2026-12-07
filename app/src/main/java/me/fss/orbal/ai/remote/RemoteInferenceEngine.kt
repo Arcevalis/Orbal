@@ -156,7 +156,7 @@ class RemoteInferenceEngine(
                                 topP = settingsRepository.topP,
                                 topK = settingsRepository.topK,
                                 minP = settingsRepository.minP,
-                                maxTokens = settingsRepository.maxTokens,
+                                maxTokens = settingsRepository.maxTokens.takeIf { it > 0 },
                                 repeatPenalty = settingsRepository.repeatPenalty,
                             ).collect { event ->
                                 when (event) {
@@ -258,7 +258,7 @@ class RemoteInferenceEngine(
                                 topP = settingsRepository.topP,
                                 topK = settingsRepository.topK,
                                 minP = settingsRepository.minP,
-                                maxTokens = settingsRepository.maxTokens,
+                                maxTokens = settingsRepository.maxTokens.takeIf { it > 0 },
                                 repeatPenalty = settingsRepository.repeatPenalty,
                             ).collect { event ->
                                 when (event) {

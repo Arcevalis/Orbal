@@ -86,7 +86,7 @@ class SettingsRepository(
         const val DEFAULT_COMPACTION_KEEP_RECENT = 10
         const val DEFAULT_REMOTE_MODEL_ID = ""
         const val DEFAULT_TEMPERATURE = 0.7f
-        const val DEFAULT_MAX_TOKENS = 2048
+        const val DEFAULT_MAX_TOKENS = 0 // 0 = unlimited: no max_tokens sent, model generates to EOS/context
         const val DEFAULT_CONTEXT_SIZE = 4096
         const val DEFAULT_TOP_P = 0.9f
         const val DEFAULT_TOP_K = 40

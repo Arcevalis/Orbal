@@ -26,7 +26,7 @@ data class SettingsUiState(
     val models: List<ModelInfo> = emptyList(),
     val activeModel: ModelInfo? = null,
     val temperature: Float = 0.7f,
-    val maxTokens: Int = 2048,
+    val maxTokens: Int = 0,
     val contextSize: Int = 4096,
     val topP: Float = 0.9f,
     val topK: Int = 40,

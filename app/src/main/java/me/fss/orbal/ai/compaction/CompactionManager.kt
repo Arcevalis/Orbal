@@ -29,7 +29,9 @@ class CompactionManager(
         val threshold = settingsRepository.compactionThreshold.coerceIn(0.5f, 0.95f)
         // Headroom for output — never cap output itself, but ensure input leaves room.
         // User wants: if a reply wants 50% of ctx, so be it — so we derive inputLimit from maxTokens.
-        val headroom = (settingsRepository.maxTokens + 512).coerceAtLeast(512)
+        // maxTokens <= 0 means unlimited (no max_tokens sent) — reserve a sane 4096 headroom.
+        val effectiveMaxTokens = if (settingsRepository.maxTokens > 0) settingsRepository.maxTokens else 4096
+        val headroom = (effectiveMaxTokens + 512).coerceAtLeast(512)
         val inputLimit = (effectiveContextMax - headroom).coerceAtLeast(effectiveContextMax / 2)
         val thresholdBased = (effectiveContextMax * threshold).toInt()
         val inputThreshold = minOf(thresholdBased, inputLimit)

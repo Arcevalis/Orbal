@@ -701,9 +701,9 @@ fun SettingsScreen(
                 steps = 20,
             )
 
-            // Max tokens — uncapped for large outputs
-            Text("Max Tokens: ${uiState.maxTokens}", style = MaterialTheme.typography.bodyMedium)
-            Text("Max tokens per response.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // Max tokens — 0 = unlimited (no max_tokens sent, server generates to EOS/context)
+            Text("Max Tokens: ${if (uiState.maxTokens <= 0) "Unlimited" else "${uiState.maxTokens}"}", style = MaterialTheme.typography.bodyMedium)
+            Text("Max tokens per response. Unlimited = generate until the model stops.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(256, 512, 1024, 2048).forEach { value ->
                     Button(
@@ -721,6 +721,18 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     ) { Text("$value") }
                 }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { viewModel.setMaxTokens(32768) },
+                    colors = if (uiState.maxTokens == 32768) ButtonDefaults.buttonColors() else ButtonDefaults.outlinedButtonColors(),
+                    modifier = Modifier.weight(1f),
+                ) { Text("32768") }
+                Button(
+                    onClick = { viewModel.setMaxTokens(0) },
+                    colors = if (uiState.maxTokens <= 0) ButtonDefaults.buttonColors() else ButtonDefaults.outlinedButtonColors(),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Unlimited") }
             }
 
             // Context size — server overrides local when connected

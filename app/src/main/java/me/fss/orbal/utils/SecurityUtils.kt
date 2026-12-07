@@ -10,9 +10,10 @@ object SecurityUtils {
 
     /**
      * Sanitize user input before sending to inference engine.
-     * Escapes special characters and enforces max length.
+     * Strips null bytes and trims. Length cap is a last-resort OOM guard only —
+     * message length is bounded by the model context window, not here.
      */
-    fun sanitizePrompt(input: String, maxLength: Int = 2048): String {
+    fun sanitizePrompt(input: String, maxLength: Int = 100_000): String {
         return input
             .take(maxLength)
             .replace("\u0000", "") // Remove null bytes
