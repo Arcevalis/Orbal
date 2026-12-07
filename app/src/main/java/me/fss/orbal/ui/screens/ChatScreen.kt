@@ -8,11 +8,11 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -107,7 +107,6 @@ import me.fss.orbal.ui.components.InputBar
 import me.fss.orbal.ui.components.LoadingIndicator
 import me.fss.orbal.ui.components.MessageBubble
 import me.fss.orbal.ui.components.StreamingMessage
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -208,234 +207,53 @@ fun ChatScreen(
         viewModel.initialize()
     }
 
-    // --- Scroll: per-token instant pin, drag-only userScrolled, manual FAB ---
-    var wasNearBottomBeforeSend by remember { mutableStateOf(true) }
-    var wasNearBottomRef by remember { mutableStateOf(true) }
-    var userScrolledDuringGeneration by remember { mutableStateOf(false) }
-    var isAutoScrolling by remember { mutableStateOf(false) }
-    var wasGenerating by remember { mutableStateOf(false) }
-    var lastAutoScrollMs by remember { mutableStateOf(0L) }
-    var generationStartMessageCount by remember { mutableStateOf(0) }
-    val isNearBottom by remember {
+    // --- Scroll ---
+    // The list renders with reverseLayout = true and index 0 is the newest item, so the
+    // bottom edge of the content is the layout anchor: token growth, the streaming→saved
+    // bubble swap and adjustResize IME changes all grow/shrink upward without any scroll
+    // call. We only ever scroll when the user asks for it (send, regenerate, FAB,
+    // conversation switch) or when they are already parked at the bottom.
+    val showStreamingTail = uiState.isGenerating ||
+        uiState.partialResponse.isNotBlank() || uiState.partialReasoning.isNotBlank()
+    var wantBottom by remember { mutableStateOf(true) }
+    val atBottom by remember {
         derivedStateOf {
-            val layout = listState.layoutInfo
-            val total = layout.totalItemsCount
-            if (total == 0) return@derivedStateOf true
-            if (layout.viewportEndOffset == 0) return@derivedStateOf true
-            if (!listState.canScrollForward) return@derivedStateOf true
-            val lastItem = layout.visibleItemsInfo.find { it.index == total - 1 }
-                ?: return@derivedStateOf false
-            val distFromBottom = (lastItem.offset + lastItem.size) - layout.viewportEndOffset
-            distFromBottom < 120
+            // In reverseLayout "backward" is toward older content, so at the bottom
+            // there is nothing to scroll backward to.
+            listState.layoutInfo.totalItemsCount == 0 || !listState.canScrollBackward
         }
     }
-
-    suspend fun scrollToBottomSmooth() {
-        val total = listState.layoutInfo.totalItemsCount
-        if (total <= 0) return
-        if (isAutoScrolling) return
-        isAutoScrolling = true
-        try { listState.animateScrollToItem(total - 1) } catch (_: Exception) {}
-        try { listState.scroll { scrollBy(8000f) } } catch (_: Exception) {}
-        isAutoScrolling = false
-        lastAutoScrollMs = System.currentTimeMillis()
-        kotlinx.coroutines.delay(40)
-        if (listState.canScrollForward) {
-            isAutoScrolling = true
-            try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-            try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
-            isAutoScrolling = false
-            lastAutoScrollMs = System.currentTimeMillis()
-            kotlinx.coroutines.delay(30)
+    // A real finger drag takes over; letting go at the bottom hands control back.
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> wantBottom = false
+                is DragInteraction.Stop, is DragInteraction.Cancel ->
+                    wantBottom = !listState.canScrollBackward
+            }
         }
     }
-
-    suspend fun scrollToBottomInstant() {
-        val total = listState.layoutInfo.totalItemsCount
-        if (total <= 0) return
-        if (isAutoScrolling) {
-            kotlinx.coroutines.delay(20)
-            if (isAutoScrolling) return
+    // Coming back to the bottom (drag, fling) re-arms following.
+    LaunchedEffect(listState) {
+        snapshotFlow { !listState.canScrollBackward }.collect { atEnd ->
+            if (atEnd) wantBottom = true
         }
-        isAutoScrolling = true
-        try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-        try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
-        isAutoScrolling = false
-        lastAutoScrollMs = System.currentTimeMillis()
-        kotlinx.coroutines.delay(35)
-        if (listState.canScrollForward) {
-            isAutoScrolling = true
-            try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-            try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
-            isAutoScrolling = false
-            lastAutoScrollMs = System.currentTimeMillis()
-            kotlinx.coroutines.delay(20)
-        }
-        kotlinx.coroutines.delay(10)
     }
-
-    suspend fun animateToBottom() {
-        // FAB is an explicit user action — clear drag flag so next token pins immediately.
-        userScrolledDuringGeneration = false
-        if (uiState.isGenerating) {
-            scrollToBottomInstant()
-        } else {
-            scrollToBottomSmooth()
-        }
+    // New or switched conversation starts parked on the newest message.
+    LaunchedEffect(uiState.currentConversation?.id) {
+        wantBottom = true
+        listState.scrollToItem(0)
+    }
+    // Content changed (user message, saved assistant row, stream ended) → pin at the next
+    // measure. requestScrollToItem is consumed by the next layout pass: instant, no retries.
+    LaunchedEffect(uiState.messages.size, uiState.isGenerating, uiState.partialResponse.isNotEmpty()) {
+        if (wantBottom) listState.requestScrollToItem(0)
     }
 
     LaunchedEffect(uiState.errorMessage) {
         uiState.errorMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.dismissError()
-        }
-    }
-
-    // Generation lifecycle: pin at start + robust pin at end (handles IME resize + DB race).
-    // Also eliminates visible snap: immediate pin hides streaming->bubble swap, then robust retries after Room.
-    LaunchedEffect(uiState.isGenerating) {
-        if (uiState.isGenerating) {
-            wasGenerating = true
-            generationStartMessageCount = uiState.messages.size
-            userScrolledDuringGeneration = false
-            wasNearBottomRef = wasNearBottomBeforeSend
-            Log.i("ScrollFix", "GEN START wasNear=$wasNearBottomBeforeSend tot=${listState.layoutInfo.totalItemsCount} msgs=${uiState.messages.size} startCount=$generationStartMessageCount")
-            if (wasNearBottomBeforeSend) {
-                kotlinx.coroutines.delay(60)
-                val total = listState.layoutInfo.totalItemsCount
-                if (total > 0) {
-                    try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                    try { listState.scroll { scrollBy(12000f) } } catch (_: Exception) {}
-                    lastAutoScrollMs = System.currentTimeMillis()
-                    Log.i("ScrollFix", "GEN START pin tot=$total cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset}")
-                }
-            }
-        } else if (wasGenerating) {
-            wasGenerating = false
-            Log.i("ScrollFix", "GEN END wasNear=$wasNearBottomBeforeSend usr=$userScrolledDuringGeneration tot=${listState.layoutInfo.totalItemsCount} msgs=${uiState.messages.size} startCount=$generationStartMessageCount cFwd=${listState.canScrollForward}")
-            // Generation just ended — robust end pin. Race: messages.size may have emitted
-            // while isGenerating still true and bailed; IME adjustResize animation ~250ms.
-            if (wasNearBottomBeforeSend && !userScrolledDuringGeneration) {
-                // Immediate pin hides the streaming item removal snap (user prompt flash)
-                try {
-                    val total0 = listState.layoutInfo.totalItemsCount
-                    Log.i("ScrollFix", "GEN END immediate pin total0=$total0 cFwd=${listState.canScrollForward}")
-                    if (total0 > 0) {
-                        isAutoScrolling = true
-                        try { listState.scrollToItem(total0 - 1) } catch (e: Exception) { Log.w("ScrollFix", "immediate scrollToItem failed $e") }
-                        try { listState.scroll { scrollBy(12000f) } } catch (e: Exception) { Log.w("ScrollFix", "immediate scrollBy failed $e") }
-                        isAutoScrolling = false
-                        lastAutoScrollMs = System.currentTimeMillis()
-                        Log.i("ScrollFix", "GEN END immediate done cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset}")
-                    }
-                } catch (e: Exception) { isAutoScrolling = false; Log.w("ScrollFix", "immediate exception $e") }
-                // Wait for Room Flow to emit new assistant message (assistant adds 1)
-                var waitAttempts = 0
-                while (uiState.messages.size <= generationStartMessageCount && waitAttempts < 12) {
-                    Log.i("ScrollFix", "GEN END waiting for DB msgs=${uiState.messages.size} <= start $generationStartMessageCount attempt $waitAttempts")
-                    kotlinx.coroutines.delay(60)
-                    try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
-                    waitAttempts++
-                }
-                Log.i("ScrollFix", "GEN END DB wait done msgs=${uiState.messages.size} tot=${listState.layoutInfo.totalItemsCount} cFwd=${listState.canScrollForward}")
-                // Ensure layout measured after streaming item -> bubble swap + IME settle (minimal delay to hide snap)
-                kotlinx.coroutines.delay(50)
-                try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
-                // 5 attempts always (don't break early) to handle late height growth from long assistant message
-                for (attempt in 0..4) {
-                    val total = listState.layoutInfo.totalItemsCount
-                    Log.i("ScrollFix", "GEN END attempt $attempt tot=$total cFwd=${listState.canScrollForward} vEnd=${listState.layoutInfo.viewportEndOffset} isNear=$isNearBottom")
-                    if (total > 0) {
-                        // Direct instant pin without extra debounce for snap-hide
-                        isAutoScrolling = true
-                        try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                        try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
-                        isAutoScrolling = false
-                        lastAutoScrollMs = System.currentTimeMillis()
-                    }
-                    Log.i("ScrollFix", "GEN END after scroll attempt $attempt cFwd=${listState.canScrollForward} distCheck isNear=$isNearBottom")
-                    kotlinx.coroutines.delay(60)
-                    try { androidx.compose.runtime.withFrameNanos {} } catch (_: Exception) {}
-                }
-                // Final guard if still not at true bottom
-                if (listState.canScrollForward) {
-                    Log.w("ScrollFix", "GEN END still canScrollForward after loops tot=${listState.layoutInfo.totalItemsCount} cFwd=${listState.canScrollForward}")
-                    val total = listState.layoutInfo.totalItemsCount
-                    if (total > 0) {
-                        isAutoScrolling = true
-                        try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                        try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
-                        isAutoScrolling = false
-                        lastAutoScrollMs = System.currentTimeMillis()
-                        kotlinx.coroutines.delay(40)
-                        // one more check
-                        if (listState.canScrollForward) {
-                            try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
-                            Log.w("ScrollFix", "GEN END final still cFwd=${listState.canScrollForward}")
-                        } else {
-                            Log.i("ScrollFix", "GEN END final success cFwd false")
-                        }
-                    }
-                } else {
-                    Log.i("ScrollFix", "GEN END success no need final guard")
-                }
-            } else {
-                Log.i("ScrollFix", "GEN END skipped pin wasNear=$wasNearBottomBeforeSend usr=$userScrolledDuringGeneration")
-            }
-        }
-    }
-
-    // Pin on new user messages only (not during streaming — per-token handles that).
-    // Only for user role to avoid fighting with generation-end pin for assistant.
-    LaunchedEffect(uiState.messages.size) {
-        if (uiState.isGenerating) return@LaunchedEffect
-        if (uiState.messages.isEmpty()) return@LaunchedEffect
-        val lastRole = uiState.messages.lastOrNull()?.message?.role
-        if (lastRole != "user") return@LaunchedEffect
-        val wasNearBottom = wasNearBottomBeforeSend || !userScrolledDuringGeneration
-        Log.i("ScrollFix", "MSG SIZE pin check lastRole=$lastRole wasNear=$wasNearBottom tot=${listState.layoutInfo.totalItemsCount} isNear=$isNearBottom")
-        if (wasNearBottom) {
-            kotlinx.coroutines.delay(80)
-            val total = listState.layoutInfo.totalItemsCount
-            if (total > 0) {
-                isAutoScrolling = true
-                try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
-                isAutoScrolling = false
-                lastAutoScrollMs = System.currentTimeMillis()
-                kotlinx.coroutines.delay(30)
-                if (listState.canScrollForward) {
-                    isAutoScrolling = true
-                    try { listState.scrollToItem(total - 1) } catch (_: Exception) {}
-                    try { listState.scroll { scrollBy(50000f) } } catch (_: Exception) {}
-                    isAutoScrolling = false
-                    lastAutoScrollMs = System.currentTimeMillis()
-                }
-                Log.i("ScrollFix", "MSG SIZE pin done cFwd=${listState.canScrollForward}")
-            }
-        } else {
-            Log.i("ScrollFix", "MSG SIZE pin skipped wasNear false")
-        }
-    }
-
-    // Detect user drag during generation — ignore programmatic scroll + settle (150ms debounce) and only when off-bottom.
-    LaunchedEffect(listState, uiState.isGenerating) {
-        androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }
-            .collect { scrolling ->
-                if (scrolling && uiState.isGenerating && !isAutoScrolling && !isNearBottom) {
-                    val sinceAuto = System.currentTimeMillis() - lastAutoScrollMs
-                    if (sinceAuto > 150) {
-                        userScrolledDuringGeneration = true
-                    }
-                }
-            }
-    }
-
-    // Full auto per-token pin during streaming
-    LaunchedEffect(uiState.partialResponse, uiState.partialReasoning) {
-        if (!uiState.isGenerating) return@LaunchedEffect
-        if (isNearBottom || !userScrolledDuringGeneration) {
-            scrollToBottomInstant()
         }
     }
 
@@ -449,10 +267,10 @@ fun ChatScreen(
             ConversationDrawer(
                 conversations = uiState.conversations,
                 currentId = uiState.currentConversation?.id,
-                onSelect = { viewModel.switchConversation(it) },
+                onSelect = { scope.launch { drawerState.close() }; viewModel.switchConversation(it) },
                 onDelete = { viewModel.deleteConversation(it.id) },
                 onRename = { conv, newTitle -> viewModel.renameConversation(conv.id, newTitle) },
-                onNew = { viewModel.newConversation() },
+                onNew = { scope.launch { drawerState.close() }; viewModel.newConversation() },
             )
         },
         gesturesEnabled = true,
@@ -671,10 +489,14 @@ fun ChatScreen(
                         modifier = Modifier
                             .fillMaxSize(),
                         state = listState,
+                        // Bottom-anchored: index 0 is the newest item and the content's
+                        // bottom edge is the layout anchor, so streaming growth and the
+                        // bubble swap never need a scroll call.
+                        reverseLayout = true,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                    if (uiState.messages.isEmpty() && !uiState.isGenerating) {
+                    if (uiState.messages.isEmpty() && !showStreamingTail) {
                         item(key = "empty") {
                             Box(
                                 modifier = Modifier.fillParentMaxSize(),
@@ -713,10 +535,27 @@ fun ChatScreen(
                         }
                     }
 
-                    items(displayMessages, key = { it.message.id }) { mwa ->
+                    // Streaming tail is the newest item, so it comes first under reverseLayout.
+                    // It also stays up during the stream→saved handoff (partial still populated,
+                    // pendingAssistantId set) so the list never loses its newest item.
+                    if (showStreamingTail) {
+                        item(key = "streaming") {
+                            if (uiState.partialResponse.isNotEmpty() || uiState.partialReasoning.isNotEmpty()) {
+                                StreamingMessage(
+                                    partialResponse = uiState.partialResponse,
+                                    partialReasoning = uiState.partialReasoning
+                                )
+                            } else {
+                                LoadingIndicator()
+                            }
+                        }
+                    }
+
+                    // Reversed: index 0 must be the newest message.
+                    items(displayMessages.asReversed(), key = { it.message.id }) { mwa ->
                         val message = mwa.message
                         MessageBubble(
-                            modifier = Modifier.animateItem(),
+                            modifier = Modifier,
                             content = message.content,
                             isUser = message.role == "user",
                             attachments = mwa.attachments,
@@ -733,29 +572,23 @@ fun ChatScreen(
                             onStopSpeaking = { viewModel.stopSpeaking() },
                             isSpeaking = uiState.speakingMessageId == message.id,
                             onRegenerate = if (message.role == "assistant" && !uiState.isGenerating) {
-                                { wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration; viewModel.regenerateFromMessage(message.id) }
+                                {
+                                    wantBottom = true
+                                    listState.requestScrollToItem(0)
+                                    viewModel.regenerateFromMessage(message.id)
+                                }
                             } else null,
                         )
                     }
 
-                    if (uiState.isGenerating) {
-                        item(key = "streaming") {
-                            Box(modifier = Modifier.animateItem()) {
-                                if (uiState.partialResponse.isNotEmpty() || uiState.partialReasoning.isNotEmpty()) {
-                                    StreamingMessage(
-                                        partialResponse = uiState.partialResponse,
-                                        partialReasoning = uiState.partialReasoning
-                                    )
-                                } else {
-                                    LoadingIndicator()
-                                }
-                            }
-                        }
-                    }
-
                     }
                     // Scroll-to-bottom FAB — shows whenever we're not at the true bottom
-                    val showJump by remember { derivedStateOf { !isNearBottom && (uiState.messages.isNotEmpty() || uiState.isGenerating) } }
+                    val showJump by remember {
+                        derivedStateOf {
+                            !atBottom && (uiState.messages.isNotEmpty() || uiState.isGenerating ||
+                                uiState.partialResponse.isNotBlank())
+                        }
+                    }
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showJump,
                         enter = fadeIn() + scaleIn(),
@@ -764,7 +597,11 @@ fun ChatScreen(
                     ) {
                         androidx.compose.material3.SmallFloatingActionButton(
                             onClick = {
-                                scope.launch { animateToBottom() }
+                                wantBottom = true
+                                scope.launch {
+                                    if (uiState.isGenerating) listState.scrollToItem(0)
+                                    else listState.animateScrollToItem(0)
+                                }
                             },
                             modifier = Modifier
                                 .padding(end = 16.dp, bottom = 16.dp)
@@ -835,7 +672,8 @@ fun ChatScreen(
                             scope.launch { snackbarHostState.showSnackbar("Compacting — please wait before sending") }
                             return@InputBar
                         }
-                        wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration
+                        wantBottom = true
+                        listState.requestScrollToItem(0)
                         viewModel.sendMessageWithImages(inputText, pendingImages)
                         inputText = ""
                         pendingImages = emptyList()
@@ -960,7 +798,8 @@ fun ChatScreen(
                     }
                     TextButton(
                         onClick = {
-                            wasNearBottomBeforeSend = isNearBottom || !userScrolledDuringGeneration
+                            wantBottom = true
+                            listState.requestScrollToItem(0)
                             viewModel.regenerateFromMessage(msg.id)
                             actionMessage = null
                         },

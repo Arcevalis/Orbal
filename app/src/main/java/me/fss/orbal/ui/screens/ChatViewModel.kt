@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -65,6 +66,10 @@ data class ChatUiState(
     val isCompacting: Boolean = false,
     val serverCtx: Int = 0,
     val queuedMessageCount: Int = 0,
+    // Row id of the assistant message the finished stream is being handed off to.
+    // While set, partialResponse/partialReasoning stay populated so the UI can keep
+    // rendering the streaming bubble until the persisted row actually arrives.
+    val pendingAssistantId: String? = null,
 )
 class ChatViewModel(
     private val application: Application,
@@ -174,12 +179,22 @@ class ChatViewModel(
                             .collect {
                                 val enriched = chatRepository.getMessagesWithAttachmentsSync(conversationId)
                                 val conv = try { chatRepository.getConversation(conversationId) } catch (_: Exception) { null }
-                                _uiState.update { s -> s.copy(
-                                    messages = enriched,
-                                    compactionSummary = conv?.compactionSummary ?: "",
-                                    compactionMessageCount = conv?.compactionMessageCount ?: 0,
-                                    compactionUpToMessageId = conv?.compactionUpToMessageId,
-                                ) }
+                                _uiState.update { s ->
+                                    // Atomic stream→bubble handoff: the cleared partial state lands in
+                                    // the same emission as the persisted row, so the chat list never
+                                    // loses its newest item (no collapse-to-user-prompt flash).
+                                    val arrived = s.pendingAssistantId
+                                        ?.let { id -> enriched.any { it.message.id == id } } == true
+                                    s.copy(
+                                        messages = enriched,
+                                        compactionSummary = conv?.compactionSummary ?: "",
+                                        compactionMessageCount = conv?.compactionMessageCount ?: 0,
+                                        compactionUpToMessageId = conv?.compactionUpToMessageId,
+                                        pendingAssistantId = if (arrived) null else s.pendingAssistantId,
+                                        partialResponse = if (arrived && !s.isGenerating) "" else s.partialResponse,
+                                        partialReasoning = if (arrived && !s.isGenerating) "" else s.partialReasoning,
+                                    )
+                                }
                             }
                     } else {
                         _uiState.update { it.copy(messages = emptyList(), compactionSummary = "", compactionMessageCount = 0, compactionUpToMessageId = null) }
@@ -534,15 +549,16 @@ class ChatViewModel(
                                         onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                     onComplete = { result ->
                         viewModelScope.launch {
-                            chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                            _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond, contextUsed = result.contextLengthUsed, contextMax = settingsRepository.effectiveContextSize) }
+                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
                             processNextQueued()
                         }
                     },
                     onCancelled = {
                         val partial = _uiState.value.partialResponse
-                        if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                        val reasoning = _uiState.value.partialReasoning
+                        viewModelScope.launch {
+                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                        }
                         processNextQueued()
                     },
                     onError = { e ->
@@ -566,15 +582,16 @@ class ChatViewModel(
                                         onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                     onComplete = { result ->
                         viewModelScope.launch {
-                            chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                            _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond) }
+                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond)
                             processNextQueued()
                         }
                     },
                     onCancelled = {
                         val partial = _uiState.value.partialResponse
-                        if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                        val reasoning = _uiState.value.partialReasoning
+                        viewModelScope.launch {
+                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                        }
                         processNextQueued()
                     },
                     onError = { e ->
@@ -591,15 +608,16 @@ class ChatViewModel(
                                     onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                 onComplete = { result ->
                     viewModelScope.launch {
-                        chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond, contextUsed = result.contextLengthUsed, contextMax = settingsRepository.effectiveContextSize) }
+                        completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
                         processNextQueued()
                     }
                 },
                 onCancelled = {
                     val partial = _uiState.value.partialResponse
-                    if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                    val reasoning = _uiState.value.partialReasoning
+                    viewModelScope.launch {
+                        completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                    }
                     processNextQueued()
                 },
                 onError = { e ->
@@ -631,6 +649,72 @@ class ChatViewModel(
             } else emptyList()
         }.reversed()
         return history to reversed
+    }
+
+    /**
+     * Ends an assistant turn without tearing the streaming bubble down early.
+     *
+     * Clearing partialResponse here would leave a hole: the streaming item disappears
+     * before Room re-emits the saved row, so the list collapses to the previous (user)
+     * message for a frame or two, then grows again — the visible "recovery scroll".
+     * Instead the partial text stays on screen and we record [ChatUiState.pendingAssistantId];
+     * the messages collector clears both in the same emission that delivers the row.
+     */
+    private suspend fun completeAssistantTurn(
+        conversationId: String,
+        content: String,
+        reasoning: String?,
+        tokensPerSecond: Float? = null,
+        contextUsed: Int? = null,
+    ) {
+        if (content.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    isGenerating = false,
+                    partialResponse = "",
+                    partialReasoning = "",
+                    tokensPerSecond = tokensPerSecond ?: it.tokensPerSecond,
+                    contextUsed = contextUsed ?: it.contextUsed,
+                )
+            }
+            return
+        }
+        val messageId = UUID.randomUUID().toString()
+        _uiState.update {
+            it.copy(
+                isGenerating = false,
+                pendingAssistantId = messageId,
+                tokensPerSecond = tokensPerSecond ?: it.tokensPerSecond,
+                contextUsed = contextUsed ?: it.contextUsed,
+                contextMax = if (contextUsed != null) settingsRepository.effectiveContextSize else it.contextMax,
+            )
+        }
+        try {
+            chatRepository.addMessage(
+                conversationId = conversationId,
+                role = "assistant",
+                content = content,
+                reasoningContent = reasoning,
+                id = messageId,
+            )
+        } catch (_: Exception) {
+            _uiState.update {
+                if (it.pendingAssistantId != messageId) it
+                else it.copy(pendingAssistantId = null, partialResponse = "", partialReasoning = "")
+            }
+            return
+        }
+        // Safety net only — normally the collector clears this the moment the row lands.
+        viewModelScope.launch {
+            delay(2000)
+            _uiState.update {
+                if (it.pendingAssistantId == messageId && !it.isGenerating) {
+                    it.copy(pendingAssistantId = null, partialResponse = "", partialReasoning = "")
+                } else {
+                    it
+                }
+            }
+        }
     }
 
     private fun processNextQueued() {
@@ -701,15 +785,16 @@ class ChatViewModel(
                                         onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                     onComplete = { result ->
                         viewModelScope.launch {
-                            chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                            _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond, contextUsed = result.contextLengthUsed, contextMax = settingsRepository.effectiveContextSize) }
+                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
                             processNextQueued()
                         }
                     },
                     onCancelled = {
                         val partial = _uiState.value.partialResponse
-                        if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                        val reasoning = _uiState.value.partialReasoning
+                        viewModelScope.launch {
+                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                        }
                         processNextQueued()
                     },
                     onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }; processNextQueued() }
@@ -730,15 +815,16 @@ class ChatViewModel(
                                         onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                     onComplete = { result ->
                         viewModelScope.launch {
-                            chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                            _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond) }
+                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond)
                             processNextQueued()
                         }
                     },
                     onCancelled = {
                         val partial = _uiState.value.partialResponse
-                        if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                        val reasoning = _uiState.value.partialReasoning
+                        viewModelScope.launch {
+                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                        }
                         processNextQueued()
                     },
                     onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}") }; processNextQueued() }
@@ -752,15 +838,16 @@ class ChatViewModel(
                                     onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                 onComplete = { result ->
                     viewModelScope.launch {
-                        chatRepository.addMessage(conversationId, "assistant", result.response, reasoningContent = result.reasoning)
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond, contextUsed = result.contextLengthUsed, contextMax = settingsRepository.effectiveContextSize) }
+                        completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
                         processNextQueued()
                     }
                 },
                 onCancelled = {
                     val partial = _uiState.value.partialResponse
-                    if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversationId, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                    val reasoning = _uiState.value.partialReasoning
+                    viewModelScope.launch {
+                        completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                    }
                     processNextQueued()
                 },
                 onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }; processNextQueued() }
@@ -879,14 +966,15 @@ class ChatViewModel(
                                     onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
                 onComplete = { result ->
                     viewModelScope.launch {
-                        chatRepository.addMessage(conversation.id, "assistant", result.response, reasoningContent = result.reasoning)
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond) }
+                        completeAssistantTurn(conversation.id, result.response, result.reasoning, result.tokensPerSecond)
                     }
                 },
                 onCancelled = {
                     val partial = _uiState.value.partialResponse
-                    if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversation.id, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                    val reasoning = _uiState.value.partialReasoning
+                    viewModelScope.launch {
+                        completeAssistantTurn(conversation.id, partial, reasoning.ifEmpty { null })
+                    }
                 },
                 onError = { e ->
                     _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}") }
@@ -927,14 +1015,15 @@ class ChatViewModel(
                                 onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
             onComplete = { result ->
                 viewModelScope.launch {
-                    chatRepository.addMessage(conversation.id, "assistant", result.response, reasoningContent = result.reasoning)
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", tokensPerSecond = result.tokensPerSecond, contextUsed = result.contextLengthUsed, contextMax = settingsRepository.effectiveContextSize) }
+                    completeAssistantTurn(conversation.id, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
                 }
             },
             onCancelled = {
                 val partial = _uiState.value.partialResponse
-                if (partial.isNotBlank()) { val reasoning = _uiState.value.partialReasoning; viewModelScope.launch { chatRepository.addMessage(conversation.id, "assistant", partial, reasoningContent = reasoning.ifEmpty { null }) } }
-                _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "") }
+                val reasoning = _uiState.value.partialReasoning
+                viewModelScope.launch {
+                    completeAssistantTurn(conversation.id, partial, reasoning.ifEmpty { null })
+                }
             },
             onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) } }
         )

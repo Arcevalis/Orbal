@@ -15,6 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
 
 @Serializable
 data class ExportedChat(
@@ -95,8 +96,18 @@ class ChatRepository(
     suspend fun getAttachmentsForMessageSync(messageId: String): List<MessageAttachment> =
         messageAttachmentDao.getForMessageSync(messageId)
 
-    suspend fun addMessage(conversationId: String, role: String, content: String, tokenCount: Int = 0, reasoningContent: String? = null): Message {
+    suspend fun addMessage(
+        conversationId: String,
+        role: String,
+        content: String,
+        tokenCount: Int = 0,
+        reasoningContent: String? = null,
+        // Callers that need to know the row id before Room re-emits can pass one in
+        // (used by the chat stream→bubble handoff to swap the streaming item atomically).
+        id: String = UUID.randomUUID().toString(),
+    ): Message {
         val message = Message(
+            id = id,
             conversationId = conversationId,
             role = role,
             content = content,
