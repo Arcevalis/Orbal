@@ -1,8 +1,10 @@
 package me.fss.orbal.ai.remote
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -241,10 +243,18 @@ class LmStudioClient() {
         val request = reqBuilder.build()
 
         var call: Call? = null
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         try {
-            call = client.newCall(request)
+            val activeCall = client.newCall(request)
+            call = activeCall
             // Ensure cancellation propagates to OkHttp Call
             coroutineContext.ensureActive()
+            // Blocking execute() ignores coroutine cancellation, and a video body can
+            // take a long time to write: cancel the socket when the job is cancelled so
+            // Stop actually stops the upload instead of finishing it in the background.
+            cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
+                if (cause is CancellationException) runCatching { activeCall.cancel() }
+            }
             val response = withContext(Dispatchers.IO) { call.execute() }
 
             if (!response.isSuccessful) {
@@ -364,6 +374,8 @@ class LmStudioClient() {
             // Cancel call on failure / cancellation
             try { call?.cancel() } catch (_: Exception) {}
             throw e
+        } finally {
+            cancelHandle?.dispose()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -617,7 +629,9 @@ class LmStudioClient() {
      */
     private fun videoRequestBody(json: String, upload: VideoUpload): RequestBody {
         val marker = VideoUpload.MARKER
-        val markerIndex = json.indexOf(marker)
+        // lastIndexOf: the real part is the last one; a user message containing the
+        // sentinel must not steal the payload slot.
+        val markerIndex = json.lastIndexOf(marker)
         require(markerIndex >= 0) { "Video placeholder missing from request body" }
         val prefix = json.substring(0, markerIndex).toByteArray(Charsets.UTF_8)
         val suffix = json.substring(markerIndex + marker.length).toByteArray(Charsets.UTF_8)
@@ -634,13 +648,24 @@ class LmStudioClient() {
                 sink.write(prefix)
                 FileInputStream(upload.file).use { input ->
                     val chunk = ByteArray(48 * 1024)
+                    var filled = 0
                     while (true) {
-                        val read = input.read(chunk)
+                        // Fill the chunk completely before encoding: a short read in the
+                        // middle would add base64 padding and break contentLength().
+                        val read = input.read(chunk, filled, chunk.size - filled)
                         if (read < 0) break
-                        val encoded = android.util.Base64.encodeToString(
-                            chunk, 0, read, android.util.Base64.NO_WRAP
+                        filled += read
+                        if (filled == chunk.size) {
+                            sink.writeUtf8(
+                                android.util.Base64.encodeToString(chunk, 0, filled, android.util.Base64.NO_WRAP)
+                            )
+                            filled = 0
+                        }
+                    }
+                    if (filled > 0) {
+                        sink.writeUtf8(
+                            android.util.Base64.encodeToString(chunk, 0, filled, android.util.Base64.NO_WRAP)
                         )
-                        sink.writeUtf8(encoded)
                     }
                 }
                 sink.write(suffix)

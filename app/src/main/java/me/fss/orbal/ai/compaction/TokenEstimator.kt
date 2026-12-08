@@ -14,6 +14,8 @@ object TokenEstimator {
      * headroom. Still images are larger (~576 at mmproj 768px).
      */
     const val TOKENS_PER_VIDEO_FRAME = 160
+    /** Frames actually replayed for a video in history (never the whole clip). */
+    const val HISTORY_FRAMES_PER_VIDEO = 4
 
     fun estimateText(text: String): Int {
         if (text.isEmpty()) return 0
@@ -54,22 +56,25 @@ object TokenEstimator {
     ): Int {
         var total = estimateText(systemPrompt) + TOKENS_PER_MESSAGE_OVERHEAD
         for (mwa in history) {
-            // History never re-uploads a video: it sends the stored frame set instead.
+            // History never re-uploads a video: it sends at most
+            // HISTORY_FRAMES_PER_VIDEO stored frames, at video-frame cost.
             val images = ChatMedia.images(mwa).size
-            val frames = ChatMedia.frames(mwa).size
-            val videoFrames = if (ChatMedia.video(mwa) != null && frames == 0) 8 else frames
-            total += estimateMessage(mwa.message.role, mwa.message.content, images + videoFrames)
+            val frames = ChatMedia.frames(mwa)
+            val videoFrames = when {
+                ChatMedia.video(mwa) == null -> 0
+                frames.isEmpty() -> HISTORY_FRAMES_PER_VIDEO
+                else -> minOf(frames.size, HISTORY_FRAMES_PER_VIDEO)
+            }
+            total += estimateMessage(
+                mwa.message.role,
+                mwa.message.content,
+                images,
+                videoTokens = videoFrames * TOKENS_PER_VIDEO_FRAME,
+            )
         }
         if (query.isNotEmpty() || queryImages > 0) {
             total += estimateMessage("user", query, queryImages)
         }
         return total
     }
-
-    fun estimateWithAttachmentsAndQuery(
-        systemPrompt: String,
-        history: List<MessageWithAttachments>,
-        query: String,
-        queryImageCount: Int
-    ): Int = estimateHistoryWithAttachments(systemPrompt, history, query, queryImageCount)
 }

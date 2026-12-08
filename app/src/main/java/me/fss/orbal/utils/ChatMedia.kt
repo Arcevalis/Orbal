@@ -25,10 +25,6 @@ object ChatMedia {
         mwa.attachments.filter { it.kind == MessageAttachment.KIND_VIDEO_FRAME }
             .sortedBy { it.timestampMs }
 
-    /** Attachments rendered in the bubble (frames are internal). */
-    fun displayable(mwa: MessageWithAttachments): List<MessageAttachment> =
-        mwa.attachments.filter { it.kind != MessageAttachment.KIND_VIDEO_FRAME }
-
     /** One line describing a video whose frames are being sent instead of the file. */
     fun frameNote(durationMs: Long, timestampsMs: List<Long>, historical: Boolean): String {
         val lead = if (historical) "video ${formatDuration(durationMs)} earlier in this chat"
@@ -39,7 +35,9 @@ object ChatMedia {
 
     fun formatDuration(ms: Long): String {
         val totalSeconds = (ms / 1000).coerceAtLeast(0)
-        return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
+        // Locale.US: these strings go into the prompt; a comma decimal separator or
+        // localized digits on the device must not change the text the model sees.
+        return String.format(java.util.Locale.US, "%d:%02d", totalSeconds / 60, totalSeconds % 60)
     }
 
     /**
@@ -50,7 +48,7 @@ object ChatMedia {
      */
     fun formatTimestamp(ms: Long): String {
         if (ms < 60_000L) {
-            return "%.1fs".format(ms / 1000.0)
+            return String.format(java.util.Locale.US, "%.1fs", ms / 1000.0)
         }
         return formatDuration(ms)
     }

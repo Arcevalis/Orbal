@@ -44,9 +44,6 @@ data class MessageAttachment(
     val timestampMs: Long = 0L,
     val posterPath: String? = null,
 ) {
-    val isVideo: Boolean get() = kind == KIND_VIDEO
-    val isVideoFrame: Boolean get() = kind == KIND_VIDEO_FRAME
-
     companion object {
         const val KIND_IMAGE = "image"
         const val KIND_VIDEO = "video"

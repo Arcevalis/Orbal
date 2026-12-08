@@ -24,6 +24,7 @@ import me.fss.orbal.utils.ChatMedia
 import me.fss.orbal.utils.CompressedImage
 import me.fss.orbal.utils.PreparedVideo
 import me.fss.orbal.utils.ImageCompressor
+import me.fss.orbal.utils.MediaGc
 import me.fss.orbal.utils.MemoryMonitor
 import me.fss.orbal.utils.TtsHelper
 import me.fss.orbal.utils.SecurityUtils
@@ -235,7 +236,13 @@ class ChatViewModel(
         if (effectiveMax <= 0) return
         val enriched = chatRepository.getMessagesWithAttachmentsSync(conversationId)
         if (enriched.size <= settingsRepository.compactionKeepRecent) return
-        val estimated = TokenEstimator.estimateHistoryWithAttachments(systemPrompt, enriched)
+        var estimated = TokenEstimator.estimateHistoryWithAttachments(systemPrompt, enriched)
+        // The pending clip is part of the prompt too; without this the pre-turn check
+        // underestimates by up to the native-video cap.
+        val triggerVideo = enriched.lastOrNull { it.message.role == "user" }?.let { ChatMedia.video(it) }
+        if (triggerVideo != null && nativeVideoFits(triggerVideo, estimated)) {
+            estimated += TokenEstimator.estimateVideoTokens(triggerVideo.durationMs, settingsRepository.videoFps)
+        }
         // update bar immediately
         _uiState.update { it.copy(contextUsed = estimated, contextMax = effectiveMax) }
         if (!compactionManager.shouldCompact(estimated, effectiveMax)) return
@@ -293,6 +300,9 @@ class ChatViewModel(
 
     fun initialize() {
         viewModelScope.launch {
+            // Drop media files no message owns any more (left over from older installs
+            // or interrupted deletes). Recent files are spared so the composer is safe.
+            try { MediaGc.sweepOrphans(getApplication(), chatRepository) } catch (_: Exception) {}
             val existing = chatRepository.getMostRecentConversation()
             val conversation = existing ?: chatRepository.createConversation()
             _uiState.update {
@@ -383,7 +393,8 @@ class ChatViewModel(
          */
         private const val NATIVE_VIDEO_TOKEN_CAP = 16_000
         private const val MAX_HISTORY_IMAGES = 12
-        private const val HISTORY_FRAMES_PER_VIDEO = 4
+        /** Reserve for the reply and template overhead when sizing a native video. */
+        private const val OUTPUT_RESERVE_TOKENS = 2_048
     }
 
     // --- Media (images + video) ---
@@ -392,29 +403,40 @@ class ChatViewModel(
         val imageDataUrls: List<String>,
         val video: VideoUpload?,
         val note: String,
+        /** Set whenever the message had a video, even when it goes out as frames. */
+        val videoDurationMs: Long? = null,
     )
 
     /** Servers that rejected a video once; later turns go straight to frames. */
     private val unsupportedVideoServers = mutableSetOf<String>()
 
     private fun serverKey(): String =
-        "${settingsRepository.remoteBaseUrl}|${settingsRepository.remoteModelId}"
+        "${settingsRepository.remoteBaseUrl.trimEnd('/')}|${settingsRepository.remoteModelId}"
+
+    /** True when the failure looks like the server rejecting the video itself. */
+    private fun isVideoRejection(e: Exception): Boolean {
+        val message = e.message ?: return false
+        val lower = message.lowercase()
+        if (Regex("HTTP (400|413|415|422)").containsMatchIn(message)) return true
+        return lower.contains("video") || lower.contains("unsupported content")
+    }
 
     /**
      * Native video is only worth it when the whole prompt still fits and prefill is
      * not absurd. Measured on the 6GB card: ~160 tokens/frame, ~176 tok/s prefill,
      * so [NATIVE_VIDEO_TOKEN_CAP] is roughly 100 s of 2 fps video (~90 s of waiting).
      */
-    private fun nativeVideoFits(video: MessageAttachment): Boolean {
+    private fun nativeVideoFits(video: MessageAttachment, promptOverheadTokens: Int): Boolean {
         if (!settingsRepository.remoteEnabled || !settingsRepository.videoNativeEnabled) return false
         if (serverKey() in unsupportedVideoServers) return false
         if (!File(video.localPath).exists()) return false
-        val tokens = TokenEstimator.estimateVideoTokens(video.durationMs, settingsRepository.videoFps)
-        // Only trust the server's *reported* window. The local slider is a fallback
-        // for on-device models, and using it here would silently disable native video
-        // before the app has probed the server.
         val serverCtx = settingsRepository.serverReportedCtx
-        val budget = if (serverCtx > 8192) minOf(NATIVE_VIDEO_TOKEN_CAP, serverCtx - 4096) else NATIVE_VIDEO_TOKEN_CAP
+        // Without a reported window we cannot know that a clip fits; fall back to
+        // frames rather than risking a silent context shift. The app probes the
+        // server at startup, so this is only the cold/offline case.
+        if (serverCtx <= 0) return false
+        val tokens = TokenEstimator.estimateVideoTokens(video.durationMs, settingsRepository.videoFps)
+        val budget = minOf(NATIVE_VIDEO_TOKEN_CAP, serverCtx - promptOverheadTokens - OUTPUT_RESERVE_TOKENS)
         return tokens in 1..budget
     }
 
@@ -430,7 +452,11 @@ class ChatViewModel(
      * engine can take it and the context affords it, otherwise the stored frame set
      * plus a note listing the frame times.
      */
-    private suspend fun buildQueryMedia(messageId: String, forceFrames: Boolean = false): QueryMedia {
+    private suspend fun buildQueryMedia(
+        messageId: String,
+        forceFrames: Boolean = false,
+        promptOverheadTokens: Int = 0,
+    ): QueryMedia {
         val attachments = chatRepository.getAttachmentsForMessageSync(messageId)
         val images = attachments
             .filter { it.kind == MessageAttachment.KIND_IMAGE }
@@ -444,8 +470,8 @@ class ChatViewModel(
             .filter { it.kind == MessageAttachment.KIND_VIDEO_FRAME }
             .sortedBy { it.timestampMs }
 
-        if (!forceFrames && nativeVideoFits(video)) {
-            return QueryMedia(images, VideoUpload(File(video.localPath), video.mimeType), "")
+        if (!forceFrames && nativeVideoFits(video, promptOverheadTokens)) {
+            return QueryMedia(images, VideoUpload(File(video.localPath), video.mimeType), "", video.durationMs)
         }
 
         val frameUrls = frames.mapNotNull { dataUrlFor(it) }
@@ -454,7 +480,7 @@ class ChatViewModel(
         } else {
             "[video ${ChatMedia.formatDuration(video.durationMs)} attached — frames unavailable]"
         }
-        return QueryMedia(images + frameUrls, null, note)
+        return QueryMedia(images + frameUrls, null, note, video.durationMs)
     }
 
     /**
@@ -482,29 +508,37 @@ class ChatViewModel(
         val rows = sliced.reversed().map { mwa ->
             val urls = mutableListOf<String>()
             var note = ""
-            if (mwa.message.role == "user" && imagesLeft > 0) {
-                ChatMedia.images(mwa)
-                    .take(ImageCompressor.MAX_IMAGES_PER_MESSAGE)
-                    .forEach { image ->
-                        if (imagesLeft > 0) dataUrlFor(image)?.let { urls.add(it); imagesLeft-- }
-                    }
+            if (mwa.message.role == "user") {
                 val video = ChatMedia.video(mwa)
-                if (video != null) {
+                // Frame choice is independent of the image budget: the note must still
+                // tell the model a video was attached once older images have been shed.
+                val picked = if (video == null) {
+                    emptyList()
+                } else {
                     val frames = ChatMedia.frames(mwa)
-                    val picked = if (frames.size <= HISTORY_FRAMES_PER_VIDEO) {
+                    if (frames.size <= TokenEstimator.HISTORY_FRAMES_PER_VIDEO) {
                         frames
                     } else {
                         frames.filterIndexed { frameIndex, _ -> frameIndex % 2 == 0 }
-                            .take(HISTORY_FRAMES_PER_VIDEO)
+                            .take(TokenEstimator.HISTORY_FRAMES_PER_VIDEO)
                     }
+                }
+
+                if (imagesLeft > 0) {
+                    ChatMedia.images(mwa)
+                        .take(ImageCompressor.MAX_IMAGES_PER_MESSAGE)
+                        .forEach { image ->
+                            if (imagesLeft > 0) dataUrlFor(image)?.let { urls.add(it); imagesLeft-- }
+                        }
                     picked.forEach { frame ->
                         if (imagesLeft > 0) dataUrlFor(frame)?.let { urls.add(it); imagesLeft-- }
                     }
-                    if (picked.isNotEmpty()) {
-                        note = "\n\n" + ChatMedia.frameNote(
-                            video.durationMs, picked.map { it.timestampMs }, historical = true
-                        )
-                    }
+                }
+
+                if (video != null && picked.isNotEmpty()) {
+                    note = "\n\n" + ChatMedia.frameNote(
+                        video.durationMs, picked.map { it.timestampMs }, historical = true
+                    )
                 }
             }
             HistoryRow(mwa.message.role, mwa.message.content + note, urls)
@@ -682,8 +716,11 @@ class ChatViewModel(
                 return@launch
             }
             _uiState.update { it.copy(isGenerating = true, partialResponse = "", partialReasoning = "", tokensPerSecond = null) }
-            val media = buildQueryMedia(triggerMessageId)
+            // History first: the native-video guard has to subtract the rest of the
+            // prompt from the server window, not just the clip.
             val (history, historyImages) = buildHistoryBefore(conversationId, triggerMessageId)
+            val promptOverhead = TokenEstimator.estimateHistory(getSystemPrompt(), history, historyImages)
+            val media = buildQueryMedia(triggerMessageId, promptOverheadTokens = promptOverhead)
             if (settingsRepository.remoteEnabled) {
                 startRemote(conversationId, triggerMessageId, triggerContent, media, history, historyImages)
             } else {
@@ -695,8 +732,8 @@ class ChatViewModel(
     /** On-device GGUF: text only, so media is announced instead of sent. */
     private fun startLocal(conversationId: String, triggerContent: String, media: QueryMedia) {
         val notice = when {
-            media.video != null ->
-                "\n\n[User attached a video — vision is off, so say you cannot see it and ask to enable the local server.]"
+            media.videoDurationMs != null ->
+                "\n\n[User attached a video (${ChatMedia.formatDuration(media.videoDurationMs)}) — vision is off, so say you cannot see it and ask to enable the local server.]"
             media.imageDataUrls.isNotEmpty() ->
                 "\n\n[User attached ${media.imageDataUrls.size} image(s) — vision is off, so describe that you cannot see images and ask to enable the local server.]"
             else -> ""
@@ -768,7 +805,15 @@ class ChatViewModel(
                 processNextQueued()
             },
             onError = { e ->
-                if (media.video != null && _uiState.value.partialResponse.isBlank()) {
+                val rejectedVideo = media.video != null && _uiState.value.partialResponse.isBlank()
+                if (rejectedVideo && !isVideoRejection(e)) {
+                    // A timeout or dead link is not evidence that the server cannot read
+                    // video; surface it instead of silently downgrading the session.
+                    _uiState.update {
+                        it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}")
+                    }
+                    processNextQueued()
+                } else if (rejectedVideo) {
                     unsupportedVideoServers.add(serverKey())
                     _uiState.update {
                         it.copy(
@@ -778,8 +823,21 @@ class ChatViewModel(
                         )
                     }
                     viewModelScope.launch {
-                        val fallback = buildQueryMedia(triggerMessageId, forceFrames = true)
-                        startRemote(conversationId, triggerMessageId, triggerContent, fallback, history, historyImages)
+                        try {
+                            if (!_uiState.value.isGenerating) return@launch
+                            val fallback = buildQueryMedia(triggerMessageId, forceFrames = true)
+                            startRemote(conversationId, triggerMessageId, triggerContent, fallback, history, historyImages)
+                        } catch (retry: Exception) {
+                            _uiState.update {
+                                it.copy(
+                                    isGenerating = false,
+                                    partialResponse = "",
+                                    partialReasoning = "",
+                                    errorMessage = "Remote: ${retry.message}",
+                                )
+                            }
+                            processNextQueued()
+                        }
                     }
                 } else {
                     _uiState.update {
@@ -969,8 +1027,9 @@ class ChatViewModel(
         val keep = settingsRepository.compactionKeepRecent.coerceIn(4, 20)
         val historyBefore = if (hasCompaction && rawHistoryBefore.size > keep) rawHistoryBefore.takeLast(keep) else rawHistoryBefore
 
-        val media = buildQueryMedia(editedUserId)
         val (historyPairs, historyImages) = buildHistoryBefore(conversation.id, editedUserId)
+        val promptOverhead = TokenEstimator.estimateHistory(getSystemPrompt(), historyPairs, historyImages)
+        val media = buildQueryMedia(editedUserId, promptOverheadTokens = promptOverhead)
 
         if (settingsRepository.remoteEnabled) {
             startRemote(conversation.id, editedUserId, sanitized, media, historyPairs, historyImages)

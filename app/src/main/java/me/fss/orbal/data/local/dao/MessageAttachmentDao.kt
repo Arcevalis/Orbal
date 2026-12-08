@@ -19,6 +19,12 @@ interface MessageAttachmentDao {
     @Query("SELECT * FROM message_attachments WHERE messageId IN (:messageIds) ORDER BY createdAt ASC")
     suspend fun getForMessagesSync(messageIds: List<String>): List<MessageAttachment>
 
+    @Query("SELECT * FROM message_attachments")
+    suspend fun getAllSync(): List<MessageAttachment>
+
+    @Query("SELECT localPath FROM message_attachments UNION SELECT posterPath FROM message_attachments WHERE posterPath IS NOT NULL")
+    suspend fun getReferencedPaths(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(attachment: MessageAttachment)
 

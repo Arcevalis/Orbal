@@ -10,7 +10,6 @@ import me.fss.orbal.data.local.entities.Message
 import me.fss.orbal.data.local.entities.MessageAttachment
 import me.fss.orbal.data.local.entities.ModelInfo
 import me.fss.orbal.utils.ChatMedia
-import me.fss.orbal.utils.CompressedImage
 import me.fss.orbal.utils.ImageCompressor
 import kotlinx.coroutines.flow.Flow
 import androidx.room.withTransaction
@@ -88,9 +87,24 @@ class ChatRepository(
 
     suspend fun updateConversation(conversation: Conversation) = conversationDao.update(conversation)
 
-    suspend fun deleteConversation(id: String) = conversationDao.delete(id)
+    suspend fun deleteConversation(id: String) {
+        // Rows cascade, files do not: remove the clip, poster and frames first.
+        val attachments = try {
+            getMessagesWithAttachmentsSync(id).flatMap { it.attachments }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        attachments.forEach { att -> ChatMedia.filesOf(att).forEach { runCatching { it.delete() } } }
+        conversationDao.delete(id)
+    }
 
     suspend fun deleteAllConversations() {
+        val attachments = try {
+            messageAttachmentDao.getAllSync()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        attachments.forEach { att -> ChatMedia.filesOf(att).forEach { runCatching { it.delete() } } }
         messageDao.deleteAll()
         conversationDao.deleteAll()
     }
@@ -119,6 +133,9 @@ class ChatRepository(
     suspend fun getAttachmentsForMessageSync(messageId: String): List<MessageAttachment> =
         messageAttachmentDao.getForMessageSync(messageId)
 
+    /** Every file path still owned by an attachment row (used by the orphan sweep). */
+    suspend fun getReferencedMediaPaths(): List<String> = messageAttachmentDao.getReferencedPaths()
+
     suspend fun addMessage(
         conversationId: String,
         role: String,
@@ -145,31 +162,6 @@ class ChatRepository(
     suspend fun addAssistantMessage(conversationId: String, content: String, reasoningContent: String?, tokenCount: Int = 0): Message {
         return addMessage(conversationId, "assistant", content, tokenCount, reasoningContent)
     }
-
-    suspend fun addMessageWithAttachments(
-        conversationId: String,
-        role: String,
-        content: String,
-        compressedImages: List<CompressedImage>,
-        tokenCount: Int = 0,
-        reasoningContent: String? = null
-    ): MessageWithAttachments = addMessageWithMedia(
-        conversationId = conversationId,
-        role = role,
-        content = content,
-        specs = compressedImages.map { ci ->
-            MediaAttachmentSpec(
-                kind = MessageAttachment.KIND_IMAGE,
-                localPath = ci.localPath,
-                mimeType = ci.mimeType,
-                width = ci.width,
-                height = ci.height,
-                sizeBytes = ci.sizeBytes,
-            )
-        },
-        tokenCount = tokenCount,
-        reasoningContent = reasoningContent,
-    )
 
     suspend fun addMessageWithMedia(
         conversationId: String,

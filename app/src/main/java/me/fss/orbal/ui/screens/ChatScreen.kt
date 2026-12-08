@@ -85,6 +85,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -113,13 +114,63 @@ import me.fss.orbal.ui.components.LoadingIndicator
 import me.fss.orbal.ui.components.MessageBubble
 import me.fss.orbal.ui.components.StreamingMessage
 import me.fss.orbal.utils.ChatMedia
+import me.fss.orbal.utils.PreparedFrame
 import me.fss.orbal.utils.PreparedVideo
 import me.fss.orbal.utils.VideoIngest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private val SensitiveDataKey = SemanticsPropertyKey<Boolean>("SensitiveData")
 private var SemanticsPropertyReceiver.sensitiveData by SensitiveDataKey
+
+// A prepared clip survives rotation/process recreation: losing it after the user
+// already recorded/copied it (and leaving its files behind) was worse than a few
+// hundred bytes of saved state.
+private fun encodePreparedVideo(video: PreparedVideo): String = buildString {
+    append(video.file.path).append('|')
+    append(video.posterFile.path).append('|')
+    append(video.durationMs).append('|')
+    append(video.width).append('|')
+    append(video.height).append('|')
+    append(video.sizeBytes).append('|')
+    append(video.mimeType).append('|')
+    append(video.frames.joinToString(",") { "${it.file.path}:${it.timestampMs}" })
+}
+
+private fun decodePreparedVideo(encoded: String): PreparedVideo? {
+    if (encoded.isBlank()) return null
+    val parts = encoded.split('|')
+    if (parts.size < 8) return null
+    return try {
+        val frames = if (parts[7].isBlank()) {
+            emptyList()
+        } else {
+            parts[7].split(',').map { entry ->
+                val separator = entry.lastIndexOf(':')
+                PreparedFrame(File(entry.substring(0, separator)), entry.substring(separator + 1).toLong())
+            }
+        }
+        PreparedVideo(
+            file = File(parts[0]),
+            posterFile = File(parts[1]),
+            frames = frames,
+            durationMs = parts[2].toLong(),
+            width = parts[3].toInt(),
+            height = parts[4].toInt(),
+            sizeBytes = parts[5].toLong(),
+            mimeType = parts[6],
+        )
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private val preparedVideoSaver = Saver<PreparedVideo?, String>(
+    save = { video -> video?.let(::encodePreparedVideo) ?: "" },
+    restore = { encoded -> decodePreparedVideo(encoded) },
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -139,9 +190,10 @@ fun ChatScreen(
     }
     var inputText by rememberSaveable { mutableStateOf("") }
     var pendingImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var pendingVideo by remember { mutableStateOf<PreparedVideo?>(null) }
+    var pendingVideo by rememberSaveable(stateSaver = preparedVideoSaver) { mutableStateOf<PreparedVideo?>(null) }
     var preparingVideo by remember { mutableStateOf(false) }
-    var pendingRecordingFile by remember { mutableStateOf<File?>(null) }
+    // Survives rotation/capture: the camera writes into this file while we are away.
+    var pendingRecordingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var playingVideoId by remember { mutableStateOf<String?>(null) }
     var viewerPath by remember { mutableStateOf<String?>(null) }
     var showImageSourceSheet by remember { mutableStateOf(false) }
@@ -164,6 +216,14 @@ fun ChatScreen(
      */
     fun preparePendingVideo(uri: Uri) {
         if (!uiState.isRemoteEnabled) {
+            // A recording lives in our cache; don't strand it when we refuse to ingest.
+            if (uri.scheme == "file") {
+                runCatching {
+                    uri.path?.let(::File)
+                        ?.takeIf { it.canonicalPath.startsWith(context.cacheDir.canonicalPath) }
+                        ?.delete()
+                }
+            }
             scope.launch {
                 snackbarHostState.showSnackbar("Video needs the local server — enable Local Model in Settings → Remote")
             }
@@ -220,8 +280,8 @@ fun ChatScreen(
         if (uri != null) preparePendingVideo(uri)
     }
     val videoCaptureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val recorded = pendingRecordingFile
-        pendingRecordingFile = null
+        val recorded = pendingRecordingPath?.let(::File)
+        pendingRecordingPath = null
         if (result.resultCode == android.app.Activity.RESULT_OK && recorded != null &&
             recorded.exists() && recorded.length() > 0
         ) {
@@ -237,7 +297,7 @@ fun ChatScreen(
     fun launchVideoCapture() {
         val dir = File(context.cacheDir, "videos").apply { mkdirs() }
         val file = File(dir, "rec_${System.currentTimeMillis()}.mp4")
-        pendingRecordingFile = file
+        pendingRecordingPath = file.absolutePath
         try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
@@ -245,12 +305,13 @@ fun ChatScreen(
                 putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 1)
                 // Best-effort limits; some camera apps ignore them, ingest enforces them.
                 putExtra(MediaStore.EXTRA_DURATION_LIMIT, 180)
-                putExtra(MediaStore.EXTRA_SIZE_LIMIT, VideoIngest.MAX_VIDEO_BYTES)
+                // Documented type is int; a Long is read back as 0 by camera apps.
+                putExtra(MediaStore.EXTRA_SIZE_LIMIT, VideoIngest.MAX_VIDEO_BYTES.toInt())
                 addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             videoCaptureLauncher.launch(intent)
         } catch (e: Exception) {
-            pendingRecordingFile = null
+            pendingRecordingPath = null
             file.delete()
             scope.launch { snackbarHostState.showSnackbar("No camera app available for video") }
         }
@@ -314,6 +375,7 @@ fun ChatScreen(
 
     LaunchedEffect(Unit) {
         viewModel.initialize()
+        withContext(Dispatchers.IO) { VideoIngest.sweepCache(context) }
     }
 
     // --- Scroll ---

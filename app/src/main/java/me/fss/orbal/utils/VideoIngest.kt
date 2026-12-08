@@ -63,6 +63,9 @@ object VideoIngest {
             if (dest.length() > MAX_VIDEO_BYTES) {
                 throw IllegalArgumentException("Video is ${dest.length() / 1024 / 1024} MB — max ${MAX_VIDEO_BYTES / 1024 / 1024} MB")
             }
+            // A recording is copied from cache when rename was not possible; the cache
+            // copy is ours to remove once the clip is safely in filesDir.
+            deleteCacheSource(context, uri)
 
             val info = probeFile(dest)
             if (info.durationMs > MAX_DURATION_MS) {
@@ -76,14 +79,30 @@ object VideoIngest {
                 posterFile = poster,
                 frames = frames,
                 durationMs = info.durationMs,
-                width = info.width,
-                height = info.height,
+                width = info.displayWidth,
+                height = info.displayHeight,
                 sizeBytes = dest.length(),
                 mimeType = mimeType,
             )
         } catch (e: Exception) {
+            // Remove the container and anything already derived from it (poster,
+            // frames), otherwise a failure halfway through extraction orphans files
+            // that nothing references.
             dest.delete()
+            dir.listFiles { f -> f.name.startsWith("${dest.nameWithoutExtension}_") }
+                ?.forEach { runCatching { it.delete() } }
             throw e
+        }
+    }
+
+    /** Removes stale cache recordings left behind by a crash or a cancelled capture. */
+    fun sweepCache(context: Context) {
+        val dir = File(context.cacheDir, "videos")
+        val cutoff = System.currentTimeMillis() - 12 * 60 * 60 * 1000L
+        dir.listFiles()?.forEach { file ->
+            if (file.name.startsWith("rec_") && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
         }
     }
 
@@ -96,7 +115,15 @@ object VideoIngest {
 
     // --- internals ---
 
-    private data class RawInfo(val durationMs: Long, val width: Int, val height: Int)
+    private data class RawInfo(
+        val durationMs: Long,
+        val width: Int,
+        val height: Int,
+        val rotation: Int = 0,
+    ) {
+        val displayWidth: Int get() = if (rotation == 90 || rotation == 270) height else width
+        val displayHeight: Int get() = if (rotation == 90 || rotation == 270) width else height
+    }
 
     private fun copyInto(context: Context, uri: Uri, dest: File) {
         // A recording lives in cacheDir/videos on the same filesystem: rename is instant.
@@ -128,6 +155,15 @@ object VideoIngest {
         }
     }
 
+    /** Deletes our own cache-side recording once it has been copied. */
+    private fun deleteCacheSource(context: Context, uri: Uri) {
+        if (uri.scheme != "file") return
+        val source = uri.path?.let(::File) ?: return
+        if (source.canonicalPath.startsWith(context.cacheDir.canonicalPath) && source.exists()) {
+            runCatching { source.delete() }
+        }
+    }
+
     private fun probeFile(file: File): RawInfo {
         val retriever = MediaMetadataRetriever()
         try {
@@ -141,8 +177,9 @@ object VideoIngest {
                 ?.toIntOrNull() ?: 0
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                 ?.toIntOrNull() ?: 0
-            val (w, h) = if (rotation == 90 || rotation == 270) height to width else width to height
-            return RawInfo(duration, w, h)
+            // Keep the encoded dimensions: decoded frames are unrotated, and the
+            // rotation is applied to the bitmap. Display dims are derived on demand.
+            return RawInfo(duration, width, height, rotation)
         } catch (e: IllegalArgumentException) {
             throw e
         } catch (e: Exception) {
@@ -205,12 +242,26 @@ object VideoIngest {
             val bitmap = scaled ?: runCatching {
                 retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
             }.getOrNull() ?: return null
-            return scaleDown(bitmap)
+            return rotate(scaleDown(bitmap), info.rotation)
         } catch (e: Exception) {
             Log.w(TAG, "frame decode failed at ${timestampMs}ms: ${e.message}")
             return null
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+
+    /** Applies the container's rotation; decoders return frames in encoded orientation. */
+    private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
+        if (degrees % 360 == 0) return bitmap
+        return try {
+            val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated != bitmap) bitmap.recycle()
+            rotated
+        } catch (e: Exception) {
+            Log.w(TAG, "rotate failed: ${e.message}")
+            bitmap
         }
     }
 

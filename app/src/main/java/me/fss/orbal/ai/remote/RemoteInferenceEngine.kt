@@ -244,6 +244,10 @@ class RemoteInferenceEngine(
                     var finalFinishReason: String? = null
                     val maxSteps = settingsRepository.maxToolCalls.coerceIn(1, 10)
                     var steps = 0
+                    // The clip is uploaded once. Tool steps keep the rest of the
+                    // conversation but replace the video part with a note; re-sending a
+                    // 100 MB data URL per step would be minutes of upload per turn.
+                    var videoForStep = queryVideo
                     val totalDuration = measureTime {
                         while (steps < maxSteps) {
                             steps++
@@ -269,7 +273,7 @@ class RemoteInferenceEngine(
                                 minP = settingsRepository.minP,
                                 maxTokens = settingsRepository.maxTokens.takeIf { it > 0 },
                                 repeatPenalty = settingsRepository.repeatPenalty,
-                                videoUpload = queryVideo,
+                                videoUpload = videoForStep,
                             ).collect { event ->
                                 when (event) {
                                     is LmStudioClient.StreamEvent.Content -> {
@@ -308,6 +312,11 @@ class RemoteInferenceEngine(
                                     is LmStudioClient.StreamEvent.ToolCalls -> collectedToolCalls = event.calls
                                     is LmStudioClient.StreamEvent.Finish -> stepFinish = event.reason
                                 }
+                            }
+
+                            if (videoForStep != null) {
+                                replaceVideoPartWithNote(messages)
+                                videoForStep = null
                             }
 
                             // For overall raw, we need the original raw content (with markers) for final parse
@@ -425,6 +434,28 @@ class RemoteInferenceEngine(
                 parsed.mapValues { (_, v) -> if (v is JsonPrimitive && v.isString) v.content else v.toString() }
             } catch (_: Exception) { emptyMap() }
         }
+    }
+
+    /**
+     * Swaps the video content part for a short note so later tool steps no longer
+     * carry (or upload) the clip. Returns false when no video part is present.
+     */
+    private fun replaceVideoPartWithNote(messages: MutableList<ChatRoleMessage>): Boolean {
+        val index = messages.indexOfLast { message ->
+            message.content?.asPartsOrNull()?.any { it.type == "video_url" } == true
+        }
+        if (index < 0) return false
+        val message = messages[index]
+        val parts = message.content?.asPartsOrNull() ?: return false
+        val replaced = parts.map { part ->
+            if (part.type == "video_url") {
+                ContentPart(type = "text", text = "[video already provided earlier in this turn]")
+            } else {
+                part
+            }
+        }
+        messages[index] = message.copy(content = MessageContent.Parts(replaced))
+        return true
     }
 
     fun stopGeneration() {
