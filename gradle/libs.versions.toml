@@ -20,6 +20,8 @@ serialization = "1.11.0"
 # metadata a 2.3.x compiler may reject. 0.41.0 is built against 2.3.21 exactly.
 # Bump this in lockstep with kotlin once KSP ships a 2.4.x release.
 markdown-renderer = "0.41.0"
+# Inline video playback (ExoPlayer) inside chat bubbles.
+media3 = "1.10.0"
 
 [libraries]
 # Compose BOM
@@ -73,6 +75,10 @@ okhttp-logging = { group = "com.squareup.okhttp3", name = "logging-interceptor",
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version = "2.7.0" }
 coil-core = { group = "io.coil-kt", name = "coil", version = "2.7.0" }
 exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version = "1.4.1" }
+
+# Inline video playback
+media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
+media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

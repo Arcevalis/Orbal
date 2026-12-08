@@ -46,6 +46,15 @@ fun ThinkingBlock(
         } ?: reasoning.take(60)
     } else null
 
+    // During streaming only the live tail is shown, capped to a few lines. Rendering
+    // the whole reasoning block made it many screens tall, which pushed the media the
+    // user had just sent out of view until the turn finished and the block collapsed.
+    val streamTail = if (isStreaming && reasoning.length > STREAM_TAIL_CHARS) {
+        "…" + reasoning.takeLast(STREAM_TAIL_CHARS)
+    } else {
+        reasoning
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -87,11 +96,15 @@ fun ThinkingBlock(
         }
         if (expanded) {
             Text(
-                text = reasoning,
+                text = if (isStreaming) streamTail else reasoning,
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.White.copy(alpha = 0.7f),
+                maxLines = if (isStreaming) 8 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 8.dp)
             )
         }
     }
 }
+
+private const val STREAM_TAIL_CHARS = 600

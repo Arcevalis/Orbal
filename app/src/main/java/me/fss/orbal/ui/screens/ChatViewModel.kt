@@ -9,15 +9,20 @@ import me.fss.orbal.ai.InferenceEngine
 import me.fss.orbal.ai.ModelManager
 import me.fss.orbal.ai.SystemPrompts
 import me.fss.orbal.ai.remote.RemoteInferenceEngine
+import me.fss.orbal.ai.remote.VideoUpload
 import me.fss.orbal.data.local.entities.Conversation
 import me.fss.orbal.data.local.entities.Message
+import me.fss.orbal.data.local.entities.MessageAttachment
 import me.fss.orbal.data.repository.ChatRepository
 import me.fss.orbal.data.repository.ExportData
 import me.fss.orbal.data.repository.ExportedChat
 import me.fss.orbal.data.repository.ExportedMessage
+import me.fss.orbal.data.repository.MediaAttachmentSpec
 import me.fss.orbal.data.repository.MessageWithAttachments
 import me.fss.orbal.data.repository.SettingsRepository
+import me.fss.orbal.utils.ChatMedia
 import me.fss.orbal.utils.CompressedImage
+import me.fss.orbal.utils.PreparedVideo
 import me.fss.orbal.utils.ImageCompressor
 import me.fss.orbal.utils.MemoryMonitor
 import me.fss.orbal.utils.TtsHelper
@@ -36,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -272,18 +278,6 @@ class ChatViewModel(
         return "$basePrompt\n\n[Earlier conversation summary ($count older messages compacted; recent $keep kept verbatim):\n$summary\n]"
     }
 
-    private suspend fun buildHistoryForRemoteWithCompaction(conversationId: String, excludeLast: Boolean): Pair<List<Pair<String,String>>, List<List<String>>> {
-        val conv = try { chatRepository.getConversation(conversationId) } catch (_: Exception) { null }
-        val hasCompaction = !conv?.compactionSummary.isNullOrBlank()
-        val keep = settingsRepository.compactionKeepRecent.coerceIn(4, 20)
-        // Use base builder then truncate if needed
-        val (rawHistory, rawImages) = buildHistoryWithImages(conversationId, excludeLast)
-        if (!hasCompaction || !settingsRepository.compactionEnabled) return rawHistory to rawImages
-        if (rawHistory.size <= keep) return rawHistory to rawImages
-        // Keep only last `keep` entries when compacted
-        return rawHistory.takeLast(keep) to rawImages.takeLast(keep)
-    }
-
     fun clearCompaction(conversationId: String) {
         viewModelScope.launch {
             try {
@@ -381,42 +375,142 @@ class ChatViewModel(
         }
     }
 
-    // Helper to build base64 data urls for a message's attachments (bounded)
-    private suspend fun getImageDataUrlsForMessage(messageId: String): List<String> {
-        return try {
-            val atts = chatRepository.getAttachmentsForMessageSync(messageId)
-            atts.take(ImageCompressor.MAX_IMAGES_PER_MESSAGE).mapNotNull { att ->
-                try {
-                    ImageCompressor.uriToBase64DataUrl(getApplication(), att.localPath)
-                } catch (e: Exception) {
-                    Log.w("ChatViewModel", "Failed to base64 for ${att.localPath}", e)
-                    null
-                }
-            }
-        } catch (_: Exception) { emptyList() }
+    companion object {
+        /**
+         * Native-video ceiling for one turn. Measured on the RTX 2060: ~160 tokens per
+         * video frame and ~176 tok/s prefill, so 16k tokens is ~100 s of 2 fps video
+         * for ~90 s of waiting. Longer clips go out as sampled frames instead.
+         */
+        private const val NATIVE_VIDEO_TOKEN_CAP = 16_000
+        private const val MAX_HISTORY_IMAGES = 12
+        private const val HISTORY_FRAMES_PER_VIDEO = 4
     }
 
-    private suspend fun buildHistoryWithImages(conversationId: String, excludeLast: Boolean = false): Pair<List<Pair<String,String>>, List<List<String>>> {
+    // --- Media (images + video) ---
+
+    private data class QueryMedia(
+        val imageDataUrls: List<String>,
+        val video: VideoUpload?,
+        val note: String,
+    )
+
+    /** Servers that rejected a video once; later turns go straight to frames. */
+    private val unsupportedVideoServers = mutableSetOf<String>()
+
+    private fun serverKey(): String =
+        "${settingsRepository.remoteBaseUrl}|${settingsRepository.remoteModelId}"
+
+    /**
+     * Native video is only worth it when the whole prompt still fits and prefill is
+     * not absurd. Measured on the 6GB card: ~160 tokens/frame, ~176 tok/s prefill,
+     * so [NATIVE_VIDEO_TOKEN_CAP] is roughly 100 s of 2 fps video (~90 s of waiting).
+     */
+    private fun nativeVideoFits(video: MessageAttachment): Boolean {
+        if (!settingsRepository.remoteEnabled || !settingsRepository.videoNativeEnabled) return false
+        if (serverKey() in unsupportedVideoServers) return false
+        if (!File(video.localPath).exists()) return false
+        val tokens = TokenEstimator.estimateVideoTokens(video.durationMs, settingsRepository.videoFps)
+        // Only trust the server's *reported* window. The local slider is a fallback
+        // for on-device models, and using it here would silently disable native video
+        // before the app has probed the server.
+        val serverCtx = settingsRepository.serverReportedCtx
+        val budget = if (serverCtx > 8192) minOf(NATIVE_VIDEO_TOKEN_CAP, serverCtx - 4096) else NATIVE_VIDEO_TOKEN_CAP
+        return tokens in 1..budget
+    }
+
+    private suspend fun dataUrlFor(attachment: MessageAttachment): String? = try {
+        ImageCompressor.uriToBase64DataUrl(getApplication(), attachment.localPath)
+    } catch (e: Exception) {
+        Log.w("ChatViewModel", "base64 failed for ${attachment.localPath}", e)
+        null
+    }
+
+    /**
+     * What to send for the message that triggered this turn: the clip itself when the
+     * engine can take it and the context affords it, otherwise the stored frame set
+     * plus a note listing the frame times.
+     */
+    private suspend fun buildQueryMedia(messageId: String, forceFrames: Boolean = false): QueryMedia {
+        val attachments = chatRepository.getAttachmentsForMessageSync(messageId)
+        val images = attachments
+            .filter { it.kind == MessageAttachment.KIND_IMAGE }
+            .take(ImageCompressor.MAX_IMAGES_PER_MESSAGE)
+            .mapNotNull { dataUrlFor(it) }
+
+        val video = attachments.firstOrNull { it.kind == MessageAttachment.KIND_VIDEO }
+            ?: return QueryMedia(images, null, "")
+
+        val frames = attachments
+            .filter { it.kind == MessageAttachment.KIND_VIDEO_FRAME }
+            .sortedBy { it.timestampMs }
+
+        if (!forceFrames && nativeVideoFits(video)) {
+            return QueryMedia(images, VideoUpload(File(video.localPath), video.mimeType), "")
+        }
+
+        val frameUrls = frames.mapNotNull { dataUrlFor(it) }
+        val note = if (frames.isNotEmpty()) {
+            ChatMedia.frameNote(video.durationMs, frames.map { it.timestampMs }, historical = false)
+        } else {
+            "[video ${ChatMedia.formatDuration(video.durationMs)} attached — frames unavailable]"
+        }
+        return QueryMedia(images + frameUrls, null, note)
+    }
+
+    /**
+     * History for everything before [beforeMessageId]. A video is never re-uploaded:
+     * each one contributes up to [HISTORY_FRAMES_PER_VIDEO] stored frames and a note,
+     * sharing the image budget with ordinary attachments.
+     */
+    private suspend fun buildHistoryBefore(
+        conversationId: String,
+        beforeMessageId: String,
+    ): Pair<List<Pair<String, String>>, List<List<String>>> {
         val enriched = chatRepository.getMessagesWithAttachmentsSync(conversationId)
-        val sliced = if (excludeLast && enriched.isNotEmpty()) enriched.dropLast(1) else enriched
-        val history = sliced.map { it.message.role to it.message.content }
-        val imageLists = mutableListOf<List<String>>()
-        // Keep up to 12 recent images for long vision chats (~50 msgs + 10 images) — cap payload
-        val allImageCounts = sliced.sumOf { it.attachments.size }
-        var imagesToInclude = 12
-        // Walk backwards to keep recent images
-        val reversedImageLists = sliced.reversed().map { mwa ->
-            if (mwa.message.role == "user" && mwa.attachments.isNotEmpty() && imagesToInclude > 0) {
-                val urls = mwa.attachments.take(ImageCompressor.MAX_IMAGES_PER_MESSAGE).mapNotNull { att ->
-                    try { ImageCompressor.uriToBase64DataUrl(getApplication(), att.localPath) } catch (_: Exception) { null }
-                }.take(imagesToInclude)
-                imagesToInclude -= urls.size
-                urls
-            } else emptyList()
+        val index = enriched.indexOfFirst { it.message.id == beforeMessageId }
+        if (index <= 0) return emptyList<Pair<String, String>>() to emptyList()
+
+        val before = enriched.take(index)
+        val conversation = try { chatRepository.getConversation(conversationId) } catch (_: Exception) { null }
+        val hasCompaction = !conversation?.compactionSummary.isNullOrBlank() && settingsRepository.compactionEnabled
+        val keep = settingsRepository.compactionKeepRecent.coerceIn(4, 20)
+        val sliced = if (hasCompaction && before.size > keep) before.takeLast(keep) else before
+
+        data class HistoryRow(val role: String, val content: String, val urls: List<String>)
+
+        var imagesLeft = MAX_HISTORY_IMAGES
+        val rows = sliced.reversed().map { mwa ->
+            val urls = mutableListOf<String>()
+            var note = ""
+            if (mwa.message.role == "user" && imagesLeft > 0) {
+                ChatMedia.images(mwa)
+                    .take(ImageCompressor.MAX_IMAGES_PER_MESSAGE)
+                    .forEach { image ->
+                        if (imagesLeft > 0) dataUrlFor(image)?.let { urls.add(it); imagesLeft-- }
+                    }
+                val video = ChatMedia.video(mwa)
+                if (video != null) {
+                    val frames = ChatMedia.frames(mwa)
+                    val picked = if (frames.size <= HISTORY_FRAMES_PER_VIDEO) {
+                        frames
+                    } else {
+                        frames.filterIndexed { frameIndex, _ -> frameIndex % 2 == 0 }
+                            .take(HISTORY_FRAMES_PER_VIDEO)
+                    }
+                    picked.forEach { frame ->
+                        if (imagesLeft > 0) dataUrlFor(frame)?.let { urls.add(it); imagesLeft-- }
+                    }
+                    if (picked.isNotEmpty()) {
+                        note = "\n\n" + ChatMedia.frameNote(
+                            video.durationMs, picked.map { it.timestampMs }, historical = true
+                        )
+                    }
+                }
+            }
+            HistoryRow(mwa.message.role, mwa.message.content + note, urls)
         }.reversed()
-        // Now reversedImageLists is in order; assign to imageLists
-        imageLists.addAll(reversedImageLists)
-        return history to imageLists
+
+        return rows.map { it.role to it.content } to rows.map { it.urls }
     }
 
     // Legacy text-only entry — delegates
@@ -424,14 +518,17 @@ class ChatViewModel(
         sendMessageWithImages(text, emptyList())
     }
 
-    fun sendMessageWithImages(text: String, imageUris: List<Uri>) {
+    fun sendMessageWithImages(text: String, imageUris: List<Uri>) =
+        sendMessageWithMedia(text, imageUris, null)
+
+    fun sendMessageWithMedia(text: String, imageUris: List<Uri>, video: PreparedVideo?) {
         // During compaction: allow typing but not sending/queuing — block send
         if (_uiState.value.isCompacting) {
             _uiState.update { it.copy(errorMessage = "Compacting conversation — you can keep typing, but sending is paused until compaction finishes.") }
             return
         }
         val sanitized = SecurityUtils.sanitizePrompt(text)
-        if (sanitized.isBlank() && imageUris.isEmpty()) return
+        if (sanitized.isBlank() && imageUris.isEmpty() && video == null) return
         val displayText = sanitized
         val conversation = _uiState.value.currentConversation ?: return
         viewModelScope.launch {
@@ -446,18 +543,66 @@ class ChatViewModel(
                     _uiState.update { it.copy(errorMessage = e.message) }
                 }
             }
-            if (compressed.isNotEmpty() && !settingsRepository.remoteEnabled) {
-                _uiState.update { it.copy(errorMessage = "Vision needs Local Model enabled — turn it on in Settings to let the model see images. Image saved but will be described as text-only.") }
+            if ((compressed.isNotEmpty() || video != null) && !settingsRepository.remoteEnabled) {
+                _uiState.update { it.copy(errorMessage = "Vision needs the local server — enable Local Model in Settings to let the model see images or video.") }
             }
+
+            val specs = mutableListOf<MediaAttachmentSpec>()
+            compressed.forEach { image ->
+                specs.add(
+                    MediaAttachmentSpec(
+                        kind = MessageAttachment.KIND_IMAGE,
+                        localPath = image.localPath,
+                        mimeType = image.mimeType,
+                        width = image.width,
+                        height = image.height,
+                        sizeBytes = image.sizeBytes,
+                    )
+                )
+            }
+            if (video != null) {
+                val videoId = UUID.randomUUID().toString()
+                specs.add(
+                    MediaAttachmentSpec(
+                        id = videoId,
+                        kind = MessageAttachment.KIND_VIDEO,
+                        localPath = video.file.absolutePath,
+                        mimeType = video.mimeType,
+                        width = video.width,
+                        height = video.height,
+                        sizeBytes = video.sizeBytes,
+                        durationMs = video.durationMs,
+                        posterPath = video.posterFile.absolutePath,
+                    )
+                )
+                video.frames.forEach { frame ->
+                    specs.add(
+                        MediaAttachmentSpec(
+                            kind = MessageAttachment.KIND_VIDEO_FRAME,
+                            localPath = frame.file.absolutePath,
+                            mimeType = "image/jpeg",
+                            parentId = videoId,
+                            timestampMs = frame.timestampMs,
+                        )
+                    )
+                }
+            }
+
             // Save user message immediately so queued messages appear in chat
-            val saved: MessageWithAttachments = if (compressed.isNotEmpty()) {
-                chatRepository.addMessageWithAttachments(conversation.id, "user", displayText, compressed)
+            val saved: MessageWithAttachments = if (specs.isNotEmpty()) {
+                chatRepository.addMessageWithMedia(conversation.id, "user", displayText, specs)
             } else {
                 val msg = chatRepository.addMessage(conversation.id, "user", displayText)
                 MessageWithAttachments(msg, emptyList())
             }
             if (conversation.title.startsWith("Chat ") || conversation.title == "New Chat") {
-                val titleBase = displayText.ifBlank { if (compressed.isNotEmpty()) "Image ${compressed.size} 📷" else "New Chat" }
+                val titleBase = displayText.ifBlank {
+                    when {
+                        video != null -> "Video ${ChatMedia.formatDuration(video.durationMs)} 🎬"
+                        compressed.isNotEmpty() -> "Image ${compressed.size} 📷"
+                        else -> "New Chat"
+                    }
+                }
                 val autoTitle = titleBase.take(40).let { if (titleBase.length > 40) "$it..." else it }
                 val updated = conversation.copy(title = autoTitle)
                 chatRepository.updateConversation(updated)
@@ -471,11 +616,11 @@ class ChatViewModel(
                 return@launch
             }
             // No queue — start generation immediately for this message
-            launchGenerationForMessage(conversation.id, saved.message.id, displayText, compressed)
+            launchGenerationForMessage(conversation.id, saved.message.id, displayText)
         }
     }
 
-    private fun launchGenerationForMessage(conversationId: String, triggerMessageId: String, triggerContent: String, triggerCompressed: List<CompressedImage>) {
+    private fun launchGenerationForMessage(conversationId: String, triggerMessageId: String, triggerContent: String) {
         viewModelScope.launch {
             // Compaction check before each generation
             if (settingsRepository.compactionEnabled) {
@@ -518,7 +663,6 @@ class ChatViewModel(
                 // Compaction started — re-queue and wait
                 generationQueue.addFirst(triggerMessageId)
                 updateQueuedCount()
-                // Retry after compaction
                 viewModelScope.launch {
                     var tries = 0
                     while (_uiState.value.isCompacting && tries < 50) {
@@ -526,129 +670,125 @@ class ChatViewModel(
                         tries++
                     }
                     if (!_uiState.value.isCompacting) {
-                        val next = if (generationQueue.isNotEmpty() && generationQueue.first() == triggerMessageId) generationQueue.removeFirst() else triggerMessageId
+                        val nextId = if (generationQueue.isNotEmpty() && generationQueue.first() == triggerMessageId) {
+                            generationQueue.removeFirst()
+                        } else {
+                            triggerMessageId
+                        }
                         updateQueuedCount()
-                        val dataUrls = getImageDataUrlsForMessage(triggerMessageId)
-                        launchGenerationForQueued(conversationId, triggerMessageId, triggerContent, dataUrls)
+                        launchGenerationForMessage(conversationId, nextId, triggerContent)
                     }
                 }
                 return@launch
             }
             _uiState.update { it.copy(isGenerating = true, partialResponse = "", partialReasoning = "", tokensPerSecond = null) }
-            val queryDataUrls = triggerCompressed.mapNotNull { ci ->
-                try { ImageCompressor.toBase64DataUrl(ci.file) } catch (e: Exception) { null }
-            }
-            val (history, historyImages) = buildHistoryForTrigger(conversationId, triggerMessageId)
-            if (queryDataUrls.isNotEmpty() && !settingsRepository.remoteEnabled) {
-                val imageNotice = "\n\n[User attached ${queryDataUrls.size} image(s) — vision is off, so describe that you cannot see images and ask to enable Local Model.]"
-                val queryForLocal = triggerContent + imageNotice
-                inferenceEngine.generateResponse(
-                    query = queryForLocal,
-                    onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                        onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                    onComplete = { result ->
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
-                            processNextQueued()
-                        }
-                    },
-                    onCancelled = {
-                        val partial = _uiState.value.partialResponse
-                        val reasoning = _uiState.value.partialReasoning
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                        }
-                        processNextQueued()
-                    },
-                    onError = { e ->
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }
-                        processNextQueued()
-                    }
-                )
-                return@launch
-            }
+            val media = buildQueryMedia(triggerMessageId)
+            val (history, historyImages) = buildHistoryBefore(conversationId, triggerMessageId)
             if (settingsRepository.remoteEnabled) {
-                val augmentedPromptBase = getAugmentedSystemPrompt(triggerContent.ifBlank { "Describe the images" })
-                val augmentedPrompt = getCompactionAugmentedPrompt(augmentedPromptBase, conversationId)
-                remoteInferenceEngine.generateResponse(
-                    query = triggerContent,
-                    queryImageDataUrls = queryDataUrls,
-                    conversationHistory = history,
-                    conversationHistoryImageDataUrls = historyImages,
-                    systemPrompt = augmentedPrompt,
-                    onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                        onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                    onComplete = { result ->
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond)
-                            processNextQueued()
-                        }
-                    },
-                    onCancelled = {
-                        val partial = _uiState.value.partialResponse
-                        val reasoning = _uiState.value.partialReasoning
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                        }
-                        processNextQueued()
-                    },
-                    onError = { e ->
-                        _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}") }
-                        processNextQueued()
-                    }
-                )
-                return@launch
+                startRemote(conversationId, triggerMessageId, triggerContent, media, history, historyImages)
+            } else {
+                startLocal(conversationId, triggerContent, media)
             }
-            inferenceEngine.generateResponse(
-                query = triggerContent,
-                onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                    onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                onComplete = { result ->
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
-                        processNextQueued()
-                    }
-                },
-                onCancelled = {
-                    val partial = _uiState.value.partialResponse
-                    val reasoning = _uiState.value.partialReasoning
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                    }
-                    processNextQueued()
-                },
-                onError = { e ->
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }
-                    processNextQueued()
-                }
-            )
         }
     }
 
-    private suspend fun buildHistoryForTrigger(conversationId: String, triggerMessageId: String): Pair<List<Pair<String,String>>, List<List<String>>> {
-        val enriched = chatRepository.getMessagesWithAttachmentsSync(conversationId)
-        val idx = enriched.indexOfFirst { it.message.id == triggerMessageId }
-        if (idx <= 0) return emptyList<Pair<String,String>>() to emptyList()
-        val before = enriched.take(idx)
-        val conv = try { chatRepository.getConversation(conversationId) } catch (_:Exception) { null }
-        val hasCompaction = !conv?.compactionSummary.isNullOrBlank() && settingsRepository.compactionEnabled
-        val keep = settingsRepository.compactionKeepRecent.coerceIn(4,20)
-        val sliced = if (hasCompaction && before.size > keep) before.takeLast(keep) else before
-        val history = sliced.map { it.message.role to it.message.content }
-        var imagesToInclude = 12
-        val reversed = sliced.reversed().map { mwa ->
-            if (mwa.message.role == "user" && mwa.attachments.isNotEmpty() && imagesToInclude >0) {
-                val urls = mwa.attachments.take(ImageCompressor.MAX_IMAGES_PER_MESSAGE).mapNotNull { att ->
-                    try { ImageCompressor.uriToBase64DataUrl(getApplication(), att.localPath) } catch (_:Exception) { null }
-                }.take(imagesToInclude)
-                imagesToInclude -= urls.size
-                urls
-            } else emptyList()
-        }.reversed()
-        return history to reversed
+    /** On-device GGUF: text only, so media is announced instead of sent. */
+    private fun startLocal(conversationId: String, triggerContent: String, media: QueryMedia) {
+        val notice = when {
+            media.video != null ->
+                "\n\n[User attached a video — vision is off, so say you cannot see it and ask to enable the local server.]"
+            media.imageDataUrls.isNotEmpty() ->
+                "\n\n[User attached ${media.imageDataUrls.size} image(s) — vision is off, so describe that you cannot see images and ask to enable the local server.]"
+            else -> ""
+        }
+        inferenceEngine.generateResponse(
+            query = triggerContent + notice,
+            onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
+            onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
+            onComplete = { result ->
+                viewModelScope.launch {
+                    completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
+                    processNextQueued()
+                }
+            },
+            onCancelled = {
+                val partial = _uiState.value.partialResponse
+                val reasoning = _uiState.value.partialReasoning
+                viewModelScope.launch {
+                    completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                }
+                processNextQueued()
+            },
+            onError = { e ->
+                _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }
+                processNextQueued()
+            }
+        )
+    }
+
+    /**
+     * Local server. A rejected video is retried once with the sampled frames and the
+     * server+model is remembered so later turns skip the failing path.
+     */
+    private suspend fun startRemote(
+        conversationId: String,
+        triggerMessageId: String,
+        triggerContent: String,
+        media: QueryMedia,
+        history: List<Pair<String, String>>,
+        historyImages: List<List<String>>,
+    ) {
+        val promptBase = getAugmentedSystemPrompt(
+            triggerContent.ifBlank { if (media.video != null) "Describe the video" else "Describe the images" }
+        )
+        val prompt = getCompactionAugmentedPrompt(promptBase, conversationId)
+        val query = if (media.note.isBlank()) triggerContent else triggerContent + "\n\n" + media.note
+
+        remoteInferenceEngine.generateResponse(
+            query = query,
+            queryImageDataUrls = media.imageDataUrls,
+            queryVideo = media.video,
+            conversationHistory = history,
+            conversationHistoryImageDataUrls = historyImages,
+            systemPrompt = prompt,
+            onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
+            onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
+            onComplete = { result ->
+                viewModelScope.launch {
+                    completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond)
+                    processNextQueued()
+                }
+            },
+            onCancelled = {
+                val partial = _uiState.value.partialResponse
+                val reasoning = _uiState.value.partialReasoning
+                viewModelScope.launch {
+                    completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
+                }
+                processNextQueued()
+            },
+            onError = { e ->
+                if (media.video != null && _uiState.value.partialResponse.isBlank()) {
+                    unsupportedVideoServers.add(serverKey())
+                    _uiState.update {
+                        it.copy(
+                            partialResponse = "",
+                            partialReasoning = "",
+                            errorMessage = "Server could not read the video — retrying with sampled frames.",
+                        )
+                    }
+                    viewModelScope.launch {
+                        val fallback = buildQueryMedia(triggerMessageId, forceFrames = true)
+                        startRemote(conversationId, triggerMessageId, triggerContent, fallback, history, historyImages)
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}")
+                    }
+                    processNextQueued()
+                }
+            }
+        )
     }
 
     /**
@@ -741,117 +881,12 @@ class ChatViewModel(
         updateQueuedCount()
         val conv = _uiState.value.currentConversation ?: return
         viewModelScope.launch {
-            val all = chatRepository.getMessagesSync(conv.id)
-            val msg = all.find { it.id == nextId }
-            if (msg == null) {
+            val message = chatRepository.getMessagesSync(conv.id).find { it.id == nextId }
+            if (message == null) {
                 processNextQueued()
                 return@launch
             }
-            val dataUrls = getImageDataUrlsForMessage(nextId)
-            launchGenerationForQueued(conv.id, nextId, msg.content, dataUrls)
-        }
-    }
-    private fun launchGenerationForQueued(conversationId: String, triggerMessageId: String, triggerContent: String, triggerDataUrls: List<String>) {
-        viewModelScope.launch {
-            if (settingsRepository.compactionEnabled) {
-                try { maybeCompactBeforeGeneration(conversationId, getSystemPrompt()) } catch (_:Exception) {}
-            }
-            if (_uiState.value.isCompacting) {
-                generationQueue.addFirst(triggerMessageId)
-                updateQueuedCount()
-                viewModelScope.launch {
-                    var tries = 0
-                    while (_uiState.value.isCompacting && tries < 50) { delay(200); tries++ }
-                    if (!_uiState.value.isCompacting) {
-                        val nid = if (generationQueue.isNotEmpty() && generationQueue.first() == triggerMessageId) generationQueue.removeFirst() else triggerMessageId
-                        updateQueuedCount()
-                        val urls = getImageDataUrlsForMessage(nid)
-                        val all2 = chatRepository.getMessagesSync(conversationId)
-                        val msg2 = all2.find { it.id == nid } ?: return@launch
-                        launchGenerationForQueued(conversationId, nid, msg2.content, urls)
-                    }
-                }
-                return@launch
-            }
-            _uiState.update { it.copy(isGenerating = true, partialResponse = "", partialReasoning = "", tokensPerSecond = null) }
-            val (history, historyImages) = buildHistoryForTrigger(conversationId, triggerMessageId)
-            if (triggerDataUrls.isNotEmpty() && !settingsRepository.remoteEnabled) {
-                val imageNotice = "\n\n[User attached ${triggerDataUrls.size} image(s) — vision is off, so describe that you cannot see images and ask to enable Local Model.]"
-                val queryForLocal = triggerContent + imageNotice
-                inferenceEngine.generateResponse(
-                    query = queryForLocal,
-                    onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                        onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                    onComplete = { result ->
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
-                            processNextQueued()
-                        }
-                    },
-                    onCancelled = {
-                        val partial = _uiState.value.partialResponse
-                        val reasoning = _uiState.value.partialReasoning
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                        }
-                        processNextQueued()
-                    },
-                    onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }; processNextQueued() }
-                )
-                return@launch
-            }
-            if (settingsRepository.remoteEnabled) {
-                val augmentedPromptBase = getAugmentedSystemPrompt(triggerContent.ifBlank { "Describe the images" })
-                val augmentedPrompt = getCompactionAugmentedPrompt(augmentedPromptBase, conversationId)
-                remoteInferenceEngine.generateResponse(
-                    query = triggerContent,
-                    queryImageDataUrls = triggerDataUrls,
-                    conversationHistory = history,
-                    conversationHistoryImageDataUrls = historyImages,
-                    systemPrompt = augmentedPrompt,
-                    onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                        onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                    onComplete = { result ->
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond)
-                            processNextQueued()
-                        }
-                    },
-                    onCancelled = {
-                        val partial = _uiState.value.partialResponse
-                        val reasoning = _uiState.value.partialReasoning
-                        viewModelScope.launch {
-                            completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                        }
-                        processNextQueued()
-                    },
-                    onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}") }; processNextQueued() }
-                )
-                return@launch
-            }
-            inferenceEngine.generateResponse(
-                query = triggerContent,
-                onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                    onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                onComplete = { result ->
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversationId, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
-                        processNextQueued()
-                    }
-                },
-                onCancelled = {
-                    val partial = _uiState.value.partialResponse
-                    val reasoning = _uiState.value.partialReasoning
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversationId, partial, reasoning.ifEmpty { null })
-                    }
-                    processNextQueued()
-                },
-                onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) }; processNextQueued() }
-            )
+            launchGenerationForMessage(conv.id, nextId, message.content)
         }
     }
 
@@ -925,73 +960,31 @@ class ChatViewModel(
         if (settingsRepository.compactionEnabled) {
             try { maybeCompactBeforeGeneration(conversation.id, getSystemPrompt()) } catch (_: Exception) {}
         }
-        val allAfterEdit = chatRepository.getMessagesSync(conversation.id)
-        val idx = allAfterEdit.indexOfFirst { it.id == editedUserId }
-        val historyBefore = if (idx > 0) allAfterEdit.take(idx).map { it.role to it.content } else emptyList()
-        // Build image lists for historyBefore
-        val enrichedBefore = chatRepository.getMessagesWithAttachmentsSync(conversation.id)
-        val historyBeforeEnriched = enrichedBefore.filter { mwa -> historyBefore.any { it.second == mwa.message.content && it.first == mwa.message.role } }
-        // Simpler: reuse buildHistoryWithImages but exclude edited user
-        val allEnriched = chatRepository.getMessagesWithAttachmentsSync(conversation.id)
-        val idxEnriched = allEnriched.indexOfFirst { it.message.id == editedUserId }
-        val rawHistoryBeforeList = if (idxEnriched > 0) allEnriched.take(idxEnriched) else emptyList()
-        // Truncate if compaction active
+
+        val enriched = chatRepository.getMessagesWithAttachmentsSync(conversation.id)
+        val index = enriched.indexOfFirst { it.message.id == editedUserId }
+        val rawHistoryBefore = if (index > 0) enriched.take(index) else emptyList()
         val convAfter = try { chatRepository.getConversation(conversation.id) } catch (_: Exception) { null }
         val hasCompaction = !convAfter?.compactionSummary.isNullOrBlank() && settingsRepository.compactionEnabled
         val keep = settingsRepository.compactionKeepRecent.coerceIn(4, 20)
-        val historyBeforeList = if (hasCompaction && rawHistoryBeforeList.size > keep) rawHistoryBeforeList.takeLast(keep) else rawHistoryBeforeList
-        val historyBeforePairs = historyBeforeList.map { it.message.role to it.message.content }
-        val historyBeforeImages = historyBeforeList.map { mwa ->
-            if (mwa.message.role == "user") {
-                mwa.attachments.take(ImageCompressor.MAX_IMAGES_PER_MESSAGE).mapNotNull { att ->
-                    try { ImageCompressor.uriToBase64DataUrl(getApplication(), att.localPath) } catch (_: Exception) { null }
-                }
-            } else emptyList()
-        }
+        val historyBefore = if (hasCompaction && rawHistoryBefore.size > keep) rawHistoryBefore.takeLast(keep) else rawHistoryBefore
 
-        val editedDataUrls = getImageDataUrlsForMessage(editedUserId)
-
-        val augmentedBase = getAugmentedSystemPrompt(sanitized)
-        val augmentedPrompt = getCompactionAugmentedPrompt(augmentedBase, conversation.id)
+        val media = buildQueryMedia(editedUserId)
+        val (historyPairs, historyImages) = buildHistoryBefore(conversation.id, editedUserId)
 
         if (settingsRepository.remoteEnabled) {
-            remoteInferenceEngine.generateResponse(
-                query = sanitized,
-                queryImageDataUrls = editedDataUrls,
-                conversationHistory = historyBeforePairs,
-                conversationHistoryImageDataUrls = historyBeforeImages,
-                systemPrompt = augmentedPrompt,
-                onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                    onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-                onComplete = { result ->
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversation.id, result.response, result.reasoning, result.tokensPerSecond)
-                    }
-                },
-                onCancelled = {
-                    val partial = _uiState.value.partialResponse
-                    val reasoning = _uiState.value.partialReasoning
-                    viewModelScope.launch {
-                        completeAssistantTurn(conversation.id, partial, reasoning.ifEmpty { null })
-                    }
-                },
-                onError = { e ->
-                    _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = "Remote: ${e.message}") }
-                }
-            )
+            startRemote(conversation.id, editedUserId, sanitized, media, historyPairs, historyImages)
             return
         }
 
         try {
-            val systemPromptBase = getSystemPrompt()
-            val systemPrompt = getCompactionAugmentedPrompt(systemPromptBase, conversation.id)
+            val systemPrompt = getCompactionAugmentedPrompt(getSystemPrompt(), conversation.id)
             modelManager.unloadModel()
             _uiState.update { it.copy(contextUsed = 0) }
-            val historyForLoad = if (historyBeforeList.isNotEmpty()) historyBeforeList.map { it.message.role to it.message.content } else historyBefore
+            val historyForLoad = historyBefore.map { it.message.role to it.message.content }
             val modelId = settingsRepository.activeModelId
             if (modelId != -1L) {
-                kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+                suspendCancellableCoroutine<Unit> { cont ->
                     viewModelScope.launch {
                         modelManager.loadModel(
                             modelId = modelId,
@@ -1008,25 +1001,7 @@ class ChatViewModel(
             return
         }
 
-        inferenceEngine.generateResponse(
-            query = sanitized,
-            onToken = { partial -> _uiState.update { it.copy(partialResponse = partial) } },
-
-                                onReasoning = { reasoning -> _uiState.update { it.copy(partialReasoning = reasoning) } },
-            onComplete = { result ->
-                viewModelScope.launch {
-                    completeAssistantTurn(conversation.id, result.response, result.reasoning, result.tokensPerSecond, result.contextLengthUsed)
-                }
-            },
-            onCancelled = {
-                val partial = _uiState.value.partialResponse
-                val reasoning = _uiState.value.partialReasoning
-                viewModelScope.launch {
-                    completeAssistantTurn(conversation.id, partial, reasoning.ifEmpty { null })
-                }
-            },
-            onError = { e -> _uiState.update { it.copy(isGenerating = false, partialResponse = "", partialReasoning = "", errorMessage = e.message) } }
-        )
+        startLocal(conversation.id, sanitized, media)
     }
 
     fun stopGeneration() {

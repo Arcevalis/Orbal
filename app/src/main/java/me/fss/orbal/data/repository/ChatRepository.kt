@@ -1,5 +1,6 @@
 package me.fss.orbal.data.repository
 
+import me.fss.orbal.data.local.ChatDatabase
 import me.fss.orbal.data.local.dao.ConversationDao
 import me.fss.orbal.data.local.dao.MessageAttachmentDao
 import me.fss.orbal.data.local.dao.MessageDao
@@ -8,9 +9,11 @@ import me.fss.orbal.data.local.entities.Conversation
 import me.fss.orbal.data.local.entities.Message
 import me.fss.orbal.data.local.entities.MessageAttachment
 import me.fss.orbal.data.local.entities.ModelInfo
+import me.fss.orbal.utils.ChatMedia
 import me.fss.orbal.utils.CompressedImage
 import me.fss.orbal.utils.ImageCompressor
 import kotlinx.coroutines.flow.Flow
+import androidx.room.withTransaction
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -44,7 +47,27 @@ data class MessageWithAttachments(
     val message: Message,
     val attachments: List<MessageAttachment> = emptyList()
 )
+
+/**
+ * Attachment row to persist with a message. Videos and their sampled frames are
+ * created together: the caller pre-generates the video row id and passes it as the
+ * frames' [parentId], so the whole set lands in one insert.
+ */
+data class MediaAttachmentSpec(
+    val kind: String,
+    val localPath: String,
+    val mimeType: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val sizeBytes: Long = 0L,
+    val durationMs: Long = 0L,
+    val parentId: String? = null,
+    val timestampMs: Long = 0L,
+    val posterPath: String? = null,
+    val id: String = UUID.randomUUID().toString(),
+)
 class ChatRepository(
+    private val database: ChatDatabase,
     private val conversationDao: ConversationDao,
     private val messageDao: MessageDao,
     private val messageAttachmentDao: MessageAttachmentDao,
@@ -130,6 +153,31 @@ class ChatRepository(
         compressedImages: List<CompressedImage>,
         tokenCount: Int = 0,
         reasoningContent: String? = null
+    ): MessageWithAttachments = addMessageWithMedia(
+        conversationId = conversationId,
+        role = role,
+        content = content,
+        specs = compressedImages.map { ci ->
+            MediaAttachmentSpec(
+                kind = MessageAttachment.KIND_IMAGE,
+                localPath = ci.localPath,
+                mimeType = ci.mimeType,
+                width = ci.width,
+                height = ci.height,
+                sizeBytes = ci.sizeBytes,
+            )
+        },
+        tokenCount = tokenCount,
+        reasoningContent = reasoningContent,
+    )
+
+    suspend fun addMessageWithMedia(
+        conversationId: String,
+        role: String,
+        content: String,
+        specs: List<MediaAttachmentSpec>,
+        tokenCount: Int = 0,
+        reasoningContent: String? = null,
     ): MessageWithAttachments {
         val message = Message(
             conversationId = conversationId,
@@ -138,19 +186,31 @@ class ChatRepository(
             tokenCount = tokenCount,
             reasoningContent = reasoningContent
         )
-        messageDao.insert(message)
-        conversationDao.incrementMessageCount(conversationId)
-        val attachments = compressedImages.map { ci ->
+        val attachments = specs.map { spec ->
             MessageAttachment(
+                id = spec.id,
                 messageId = message.id,
-                localPath = ci.localPath,
-                mimeType = ci.mimeType,
-                width = ci.width,
-                height = ci.height,
-                sizeBytes = ci.sizeBytes
+                localPath = spec.localPath,
+                mimeType = spec.mimeType,
+                width = spec.width,
+                height = spec.height,
+                sizeBytes = spec.sizeBytes,
+                kind = spec.kind,
+                durationMs = spec.durationMs,
+                parentId = spec.parentId,
+                timestampMs = spec.timestampMs,
+                posterPath = spec.posterPath,
             )
         }
-        if (attachments.isNotEmpty()) messageAttachmentDao.insertAll(attachments)
+        // One transaction: Room notifies the messages Flow only after the attachments
+        // are committed too. Without this the collector could read the new message
+        // before its media rows existed, and the bubble stayed media-less until the
+        // assistant row landed at the end of the turn.
+        database.withTransaction {
+            messageDao.insert(message)
+            conversationDao.incrementMessageCount(conversationId)
+            if (attachments.isNotEmpty()) messageAttachmentDao.insertAll(attachments)
+        }
         return MessageWithAttachments(message, attachments)
     }
 
@@ -158,7 +218,7 @@ class ChatRepository(
         // Delete physical files first
         try {
             val atts = messageAttachmentDao.getForMessageSync(id)
-            atts.forEach { File(it.localPath).delete() }
+            atts.forEach { att -> ChatMedia.filesOf(att).forEach { it.delete() } }
         } catch (_: Exception) {}
         messageDao.delete(id)
     }
@@ -176,7 +236,7 @@ class ChatRepository(
                 toDelete.forEach { msg ->
                     try {
                         val atts = messageAttachmentDao.getForMessageSync(msg.id)
-                        atts.forEach { File(it.localPath).delete() }
+                        atts.forEach { att -> ChatMedia.filesOf(att).forEach { it.delete() } }
                     } catch (_: Exception) {}
                 }
             }

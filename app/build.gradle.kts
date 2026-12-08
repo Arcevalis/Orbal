@@ -124,6 +124,10 @@ dependencies {
     implementation(libs.coil.core)
     implementation(libs.exifinterface)
 
+    // Inline video playback in chat bubbles (TextureView-backed PlayerView)
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.ui)
+
     // Debug
     debugImplementation(libs.compose.ui.tooling)
 }

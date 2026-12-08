@@ -52,7 +52,8 @@ sealed class MessageContent {
 data class ContentPart(
     val type: String,
     val text: String? = null,
-    @SerialName("image_url") val imageUrl: ImageUrl? = null
+    @SerialName("image_url") val imageUrl: ImageUrl? = null,
+    @SerialName("video_url") val videoUrl: ImageUrl? = null,
 )
 
 @Serializable
@@ -105,6 +106,25 @@ data class ChatRoleMessage(
         fun user(text: String) = ChatRoleMessage(role = "user", content = MessageContent.Text(text))
         fun assistant(text: String?) = ChatRoleMessage(role = "assistant", content = text?.let { MessageContent.Text(it) })
         fun tool(text: String, toolCallId: String?) = ChatRoleMessage(role = "tool", content = MessageContent.Text(text), toolCallId = toolCallId)
+        /**
+         * A video part plus the prompt text. The server samples frames itself.
+         * [videoDataUrl] uses [me.fss.orbal.ai.remote.VideoUpload.MARKER] as the
+         * base64 placeholder; the client streams the real bytes in.
+         */
+        fun userWithVideo(text: String, videoDataUrl: String, imageDataUrls: List<String> = emptyList()): ChatRoleMessage {
+            val parts = mutableListOf<ContentPart>()
+            if (text.isNotBlank()) {
+                parts.add(ContentPart(type = "text", text = text))
+            } else {
+                parts.add(ContentPart(type = "text", text = "Describe the video"))
+            }
+            imageDataUrls.forEach { url ->
+                parts.add(ContentPart(type = "image_url", imageUrl = ImageUrl(url)))
+            }
+            parts.add(ContentPart(type = "video_url", videoUrl = ImageUrl(videoDataUrl)))
+            return ChatRoleMessage(role = "user", content = MessageContent.Parts(parts))
+        }
+
         fun userWithImages(text: String, imageDataUrls: List<String>): ChatRoleMessage {
             if (imageDataUrls.isEmpty()) return user(text)
             val parts = mutableListOf<ContentPart>()

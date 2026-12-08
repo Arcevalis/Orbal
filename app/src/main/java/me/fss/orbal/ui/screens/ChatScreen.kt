@@ -5,9 +5,11 @@ import me.fss.orbal.di.LocalAppContainer
 import me.fss.orbal.di.AppContainer
 import androidx.lifecycle.viewmodel.compose.viewModel
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -48,6 +50,8 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -102,11 +106,15 @@ import coil.compose.AsyncImage
 import me.fss.orbal.ai.ModelManager
 import me.fss.orbal.data.local.entities.Conversation
 import me.fss.orbal.data.local.entities.Message
+import me.fss.orbal.data.local.entities.MessageAttachment
 import me.fss.orbal.data.repository.MessageWithAttachments
 import me.fss.orbal.ui.components.InputBar
 import me.fss.orbal.ui.components.LoadingIndicator
 import me.fss.orbal.ui.components.MessageBubble
 import me.fss.orbal.ui.components.StreamingMessage
+import me.fss.orbal.utils.ChatMedia
+import me.fss.orbal.utils.PreparedVideo
+import me.fss.orbal.utils.VideoIngest
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -131,6 +139,10 @@ fun ChatScreen(
     }
     var inputText by rememberSaveable { mutableStateOf("") }
     var pendingImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var pendingVideo by remember { mutableStateOf<PreparedVideo?>(null) }
+    var preparingVideo by remember { mutableStateOf(false) }
+    var pendingRecordingFile by remember { mutableStateOf<File?>(null) }
+    var playingVideoId by remember { mutableStateOf<String?>(null) }
     var viewerPath by remember { mutableStateOf<String?>(null) }
     var showImageSourceSheet by remember { mutableStateOf(false) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
@@ -145,6 +157,33 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
+
+    /**
+     * Copy the clip into app storage, extract its poster and 8 frames. Runs before
+     * sending so the chip can show duration/cost and the send path never blocks.
+     */
+    fun preparePendingVideo(uri: Uri) {
+        if (!uiState.isRemoteEnabled) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Video needs the local server — enable Local Model in Settings → Remote")
+            }
+            return
+        }
+        preparingVideo = true
+        scope.launch {
+            try {
+                val prepared = VideoIngest.prepare(context, uri)
+                pendingVideo?.let { VideoIngest.discard(it) }
+                pendingImages = emptyList()
+                pendingVideo = prepared
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar(e.message ?: "Could not prepare the video")
+            } finally {
+                preparingVideo = false
+            }
+        }
+    }
+
     // Launchers
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4)) { uris ->
         if (uris.isNotEmpty()) {
@@ -174,6 +213,76 @@ fun ChatScreen(
             }
         } else {
             scope.launch { snackbarHostState.showSnackbar("Camera permission denied") }
+        }
+    }
+
+    val videoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) preparePendingVideo(uri)
+    }
+    val videoCaptureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val recorded = pendingRecordingFile
+        pendingRecordingFile = null
+        if (result.resultCode == android.app.Activity.RESULT_OK && recorded != null &&
+            recorded.exists() && recorded.length() > 0
+        ) {
+            preparePendingVideo(Uri.fromFile(recorded))
+        } else {
+            recorded?.delete()
+            if (result.resultCode == android.app.Activity.RESULT_OK) {
+                scope.launch { snackbarHostState.showSnackbar("Recording failed — no video was written") }
+            }
+        }
+    }
+
+    fun launchVideoCapture() {
+        val dir = File(context.cacheDir, "videos").apply { mkdirs() }
+        val file = File(dir, "rec_${System.currentTimeMillis()}.mp4")
+        pendingRecordingFile = file
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(MediaStore.ACTION_VIDEO_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 1)
+                // Best-effort limits; some camera apps ignore them, ingest enforces them.
+                putExtra(MediaStore.EXTRA_DURATION_LIMIT, 180)
+                putExtra(MediaStore.EXTRA_SIZE_LIMIT, VideoIngest.MAX_VIDEO_BYTES)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            videoCaptureLauncher.launch(intent)
+        } catch (e: Exception) {
+            pendingRecordingFile = null
+            file.delete()
+            scope.launch { snackbarHostState.showSnackbar("No camera app available for video") }
+        }
+    }
+
+    val videoPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            launchVideoCapture()
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Camera permission denied") }
+        }
+    }
+
+    fun launchVideoCaptureChecked() {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) launchVideoCapture() else videoPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    fun openVideo(attachment: MessageAttachment) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                File(attachment.localPath)
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, attachment.mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            scope.launch { snackbarHostState.showSnackbar("No app can play this video") }
         }
     }
 
@@ -561,6 +670,11 @@ fun ChatScreen(
                             attachments = mwa.attachments,
                             reasoningContent = message.reasoningContent,
                             onImageClick = { path -> viewerPath = path },
+                            onOpenVideo = { attachment -> openVideo(attachment) },
+                            playingVideoId = playingVideoId,
+                            onPlayVideo = { attachment ->
+                                playingVideoId = if (playingVideoId == attachment.id) null else attachment.id
+                            },
                             onLongPress = {
                                 if (!uiState.isGenerating) {
                                     actionMessage = mwa
@@ -674,58 +788,102 @@ fun ChatScreen(
                         }
                         wantBottom = true
                         listState.requestScrollToItem(0)
-                        viewModel.sendMessageWithImages(inputText, pendingImages)
+                        viewModel.sendMessageWithMedia(inputText, pendingImages, pendingVideo)
                         inputText = ""
                         pendingImages = emptyList()
+                        pendingVideo = null
                     },
                     onStop = { viewModel.stopGeneration() },
                     isGenerating = uiState.isGenerating,
                     isCompacting = uiState.isCompacting,
                     queuedCount = uiState.queuedMessageCount,
-                    enabled = isModelReady,
+                    enabled = isModelReady && !preparingVideo,
                     pendingImages = pendingImages,
-                    onAddImage = { showImageSourceSheet = true },
+                    onAddMedia = { showImageSourceSheet = true },
                     onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it == uri } },
+                    pendingVideo = pendingVideo,
+                    onRemoveVideo = {
+                        pendingVideo?.let { VideoIngest.discard(it) }
+                        pendingVideo = null
+                    },
                 )
             }
         }
     }
 
+    if (preparingVideo) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Preparing video") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("Copying the clip and extracting a poster plus 8 frames…")
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
     if (showImageSourceSheet) {
+        val hasPendingImages = pendingImages.isNotEmpty()
         AlertDialog(
             onDismissRequest = { showImageSourceSheet = false },
-            title = { Text("Add image") },
+            title = { Text("Add media") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(
                         onClick = { showImageSourceSheet = false; launchGallery() },
+                        enabled = !hasPendingImages || pendingImages.size < 4,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
-                        Text("Choose from gallery")
+                        Text("Choose photos")
                         Spacer(modifier = Modifier.weight(1f))
                     }
                     TextButton(
                         onClick = { showImageSourceSheet = false; launchCamera() },
+                        enabled = !hasPendingImages || pendingImages.size < 4,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
                         Text("Take photo")
                         Spacer(modifier = Modifier.weight(1f))
                     }
-                    if (pendingImages.isNotEmpty()) {
-                        Text(
-                            text = "${pendingImages.size}/4 images selected. Tap X on preview to remove.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = "Vision needs Local Model enabled. Up to 4 images (1024px, JPEG).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    TextButton(
+                        onClick = {
+                            showImageSourceSheet = false
+                            videoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        },
+                        enabled = !hasPendingImages,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
+                        Text("Choose video")
+                        Spacer(modifier = Modifier.weight(1f))
                     }
+                    TextButton(
+                        onClick = { showImageSourceSheet = false; launchVideoCaptureChecked() },
+                        enabled = !hasPendingImages,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.padding(end = 8.dp))
+                        Text("Record video")
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    Text(
+                        text = when {
+                            pendingVideo != null ->
+                                "Video ${ChatMedia.formatDuration(pendingVideo!!.durationMs)} ready. One video per message."
+                            hasPendingImages ->
+                                "${pendingImages.size}/4 photos selected. Tap X on a preview to remove."
+                            else ->
+                                "Up to 4 photos (JPEG) or one video (max 100 MB / 10 min). Needs the local server."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             },
             confirmButton = { TextButton(onClick = { showImageSourceSheet = false }) { Text("Close") } },

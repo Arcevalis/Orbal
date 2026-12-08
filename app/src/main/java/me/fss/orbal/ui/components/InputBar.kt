@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
@@ -39,6 +40,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import me.fss.orbal.utils.ChatMedia
+import me.fss.orbal.utils.PreparedVideo
 
 @Composable
 fun InputBar(
@@ -49,19 +52,66 @@ fun InputBar(
     isGenerating: Boolean,
     enabled: Boolean,
     pendingImages: List<Uri> = emptyList(),
-    onAddImage: (() -> Unit)? = null,
+    onAddMedia: (() -> Unit)? = null,
     onRemoveImage: ((Uri) -> Unit)? = null,
+    pendingVideo: PreparedVideo? = null,
+    onRemoveVideo: (() -> Unit)? = null,
     maxImages: Int = 4,
     modifier: Modifier = Modifier,
     isCompacting: Boolean = false,
     queuedCount: Int = 0,
 ) {
+    val hasPendingMedia = pendingImages.isNotEmpty() || pendingVideo != null
+    val canAttachMore = pendingVideo == null && pendingImages.size < maxImages
     Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        if (pendingImages.isNotEmpty()) {
+        pendingVideo?.let { video ->
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 8.dp)
+                    .size(128.dp, 72.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black)
+            ) {
+                AsyncImage(
+                    model = video.posterFile,
+                    contentDescription = "Pending video",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = ChatMedia.formatDuration(video.durationMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White
+                    )
+                }
+                IconButton(
+                    onClick = { onRemoveVideo?.invoke() },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(24.dp)
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Remove video",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        }
+        if (pendingImages.isNotEmpty() && pendingVideo == null) {
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -118,20 +168,20 @@ fun InputBar(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Bottom
         ) {
-            // Image add button — enabled during generation for queueing, disabled during compaction
-            if (onAddImage != null) {
+            // Media add button — enabled during generation for queueing, disabled during compaction
+            if (onAddMedia != null) {
                 IconButton(
-                    onClick = onAddImage,
-                    enabled = enabled && !isCompacting && pendingImages.size < maxImages,
+                    onClick = onAddMedia,
+                    enabled = enabled && !isCompacting && canAttachMore,
                     modifier = Modifier
                         .padding(end = 4.dp)
                         .size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.AddPhotoAlternate,
-                        contentDescription = "Add image",
+                        contentDescription = "Add photo or video",
                         tint = when {
-                            pendingImages.size >= maxImages -> Color.White.copy(alpha = 0.4f)
+                            !canAttachMore -> Color.White.copy(alpha = 0.4f)
                             isCompacting -> Color.White.copy(alpha = 0.4f)
                             else -> Color.White
                         }
@@ -148,11 +198,11 @@ fun InputBar(
                 placeholder = {
                     Text(
                         when {
-                            isCompacting && pendingImages.isNotEmpty() -> "Caption (sending paused)…"
+                            isCompacting && hasPendingMedia -> "Caption (sending paused)…"
                             isCompacting -> "You can type — sending paused during compaction…"
                             isGenerating && queuedCount > 0 -> "Queue a follow-up… (${queuedCount} queued)"
                             isGenerating -> "Queue a follow-up…"
-                            pendingImages.isNotEmpty() -> "Add a caption…"
+                            hasPendingMedia -> "Add a caption…"
                             else -> "Type a message…"
                         }
                     )
@@ -168,7 +218,7 @@ fun InputBar(
                     imeAction = ImeAction.Send
                 ),
                 keyboardActions = KeyboardActions(
-                    onSend = { if (!isCompacting && (value.isNotBlank() || pendingImages.isNotEmpty()) && enabled) onSend() }
+                    onSend = { if (!isCompacting && (value.isNotBlank() || hasPendingMedia) && enabled) onSend() }
                 ),
                 maxLines = 6,
             )
@@ -192,7 +242,7 @@ fun InputBar(
                             tint = Color.White
                         )
                     }
-                    val canQueue = (value.isNotBlank() || pendingImages.isNotEmpty()) && enabled && !isCompacting
+                    val canQueue = (value.isNotBlank() || hasPendingMedia) && enabled && !isCompacting
                     Box {
                         FilledIconButton(
                             onClick = onSend,
@@ -223,7 +273,7 @@ fun InputBar(
                     }
                 }
             } else {
-                val canSend = (value.isNotBlank() || pendingImages.isNotEmpty()) && enabled && !isCompacting
+                val canSend = (value.isNotBlank() || hasPendingMedia) && enabled && !isCompacting
                 Box {
                     FilledIconButton(
                         onClick = onSend,

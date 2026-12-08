@@ -58,7 +58,14 @@ class CompactionManager(
             for (mwa in toSummarize) {
                 val role = mwa.message.role
                 val content = mwa.message.content.take(800) // cap per msg
-                val imgNote = if (mwa.attachments.isNotEmpty()) " [Attached ${mwa.attachments.size} image(s)]" else ""
+                val imgCount = me.fss.orbal.utils.ChatMedia.images(mwa).size
+                val video = me.fss.orbal.utils.ChatMedia.video(mwa)
+                val imgNote = buildString {
+                    if (imgCount > 0) append(" [Attached $imgCount image(s)]")
+                    if (video != null) {
+                        append(" [Attached video ${me.fss.orbal.utils.ChatMedia.formatDuration(video.durationMs)}]")
+                    }
+                }
                 appendLine("${role.uppercase()}: $content$imgNote")
                 // hard cap total transcript to ~12k chars to avoid exceeding model input
                 if (length > 12000) {
@@ -133,10 +140,12 @@ class CompactionManager(
     private fun heuristicSummary(toSummarize: List<MessageWithAttachments>): String {
         val firstUser = toSummarize.firstOrNull { it.message.role == "user" }?.message?.content?.take(200) ?: ""
         val lastAssistant = toSummarize.lastOrNull { it.message.role == "assistant" }?.message?.content?.take(200) ?: ""
-        val imgCount = toSummarize.sumOf { it.attachments.size }
+        val imgCount = toSummarize.sumOf { me.fss.orbal.utils.ChatMedia.images(it).size }
+        val videoCount = toSummarize.count { me.fss.orbal.utils.ChatMedia.video(it) != null }
         return buildString {
             append("Earlier conversation summary (${toSummarize.size} messages")
             if (imgCount > 0) append(", $imgCount images")
+            if (videoCount > 0) append(", $videoCount video(s)")
             append("):\n")
             if (firstUser.isNotBlank()) append("- Started with: $firstUser\n")
             if (lastAssistant.isNotBlank()) append("- Last assistant: $lastAssistant\n")

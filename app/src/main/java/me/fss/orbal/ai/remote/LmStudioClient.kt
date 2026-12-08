@@ -21,7 +21,10 @@ import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -38,7 +41,8 @@ class LmStudioClient() {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS) // infinite for streaming
-            .writeTimeout(15, TimeUnit.SECONDS)
+            // Inline video bodies can be tens of MB; the timeout is per write, not total.
+            .writeTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -200,6 +204,7 @@ class LmStudioClient() {
         minP: Float? = null,
         maxTokens: Int? = null,
         repeatPenalty: Float? = null,
+        videoUpload: VideoUpload? = null,
     ): Flow<StreamEvent> = flow {
         val normalized = normalizeBaseUrl(baseUrl)
         require(normalized.isNotBlank()) { "Base URL is empty" }
@@ -221,7 +226,11 @@ class LmStudioClient() {
         )
         val jsonBody = json.encodeToString(reqBody)
         val mediaType = "application/json".toMediaType()
-        val body = jsonBody.toRequestBody(mediaType)
+        val body = if (videoUpload != null) {
+            videoRequestBody(jsonBody, videoUpload)
+        } else {
+            jsonBody.toRequestBody(mediaType)
+        }
 
         val reqBuilder = Request.Builder()
             .url(url)
@@ -597,5 +606,45 @@ class LmStudioClient() {
                 Result.success(text)
             }
         } catch (e: Exception) { Result.failure(e) }
+    }
+
+    /**
+     * JSON with a base64 video streamed into its marker slot.
+     *
+     * Base64 is produced in 48 KiB chunks (a multiple of 3, so no padding mid-stream)
+     * and written straight to the socket. [contentLength] is computed exactly, which
+     * matters because llama.cpp's HTTP server does not accept chunked request bodies.
+     */
+    private fun videoRequestBody(json: String, upload: VideoUpload): RequestBody {
+        val marker = VideoUpload.MARKER
+        val markerIndex = json.indexOf(marker)
+        require(markerIndex >= 0) { "Video placeholder missing from request body" }
+        val prefix = json.substring(0, markerIndex).toByteArray(Charsets.UTF_8)
+        val suffix = json.substring(markerIndex + marker.length).toByteArray(Charsets.UTF_8)
+        val fileSize = upload.file.length()
+        require(fileSize > 0L) { "Video file is empty: ${upload.file.name}" }
+        val encodedLength = 4L * ((fileSize + 2L) / 3L)
+
+        return object : RequestBody() {
+            override fun contentType() = "application/json".toMediaType()
+
+            override fun contentLength(): Long = prefix.size.toLong() + encodedLength + suffix.size.toLong()
+
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(prefix)
+                FileInputStream(upload.file).use { input ->
+                    val chunk = ByteArray(48 * 1024)
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        val encoded = android.util.Base64.encodeToString(
+                            chunk, 0, read, android.util.Base64.NO_WRAP
+                        )
+                        sink.writeUtf8(encoded)
+                    }
+                }
+                sink.write(suffix)
+            }
+        }
     }
 }

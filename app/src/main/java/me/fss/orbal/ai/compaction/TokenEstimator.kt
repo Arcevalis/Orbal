@@ -1,19 +1,35 @@
 package me.fss.orbal.ai.compaction
 
 import me.fss.orbal.data.repository.MessageWithAttachments
+import me.fss.orbal.utils.ChatMedia
+import kotlin.math.ceil
 
 object TokenEstimator {
     const val CHARS_PER_TOKEN = 4
     const val TOKENS_PER_MESSAGE_OVERHEAD = 8 // role + formatting
     const val TOKENS_PER_IMAGE = 512 // avg for 1024px vision via gemma mmproj
+    /**
+     * Measured on the Qwen4 mmproj (2026-12-08): a 30 s / 60-frame clip at 2 fps
+     * produced 9,293 prompt tokens, i.e. ~153 per video frame. Rounded up for
+     * headroom. Still images are larger (~576 at mmproj 768px).
+     */
+    const val TOKENS_PER_VIDEO_FRAME = 160
 
     fun estimateText(text: String): Int {
         if (text.isEmpty()) return 0
         return (text.length / CHARS_PER_TOKEN).coerceAtLeast(1)
     }
 
-    fun estimateMessage(role: String, content: String, imageCount: Int = 0): Int {
-        return estimateText(content) + TOKENS_PER_MESSAGE_OVERHEAD + (imageCount * TOKENS_PER_IMAGE)
+    fun estimateMessage(role: String, content: String, imageCount: Int = 0, videoTokens: Int = 0): Int {
+        return estimateText(content) + TOKENS_PER_MESSAGE_OVERHEAD +
+            (imageCount * TOKENS_PER_IMAGE) + videoTokens
+    }
+
+    /** Prompt cost of sending a whole clip to a server that samples at [fps]. */
+    fun estimateVideoTokens(durationMs: Long, fps: Float): Int {
+        if (durationMs <= 0L || fps <= 0f) return 0
+        val frames = ceil(durationMs / 1000.0 * fps).toInt().coerceAtLeast(1)
+        return frames * TOKENS_PER_VIDEO_FRAME
     }
 
     fun estimateHistory(
@@ -38,7 +54,11 @@ object TokenEstimator {
     ): Int {
         var total = estimateText(systemPrompt) + TOKENS_PER_MESSAGE_OVERHEAD
         for (mwa in history) {
-            total += estimateMessage(mwa.message.role, mwa.message.content, mwa.attachments.size)
+            // History never re-uploads a video: it sends the stored frame set instead.
+            val images = ChatMedia.images(mwa).size
+            val frames = ChatMedia.frames(mwa).size
+            val videoFrames = if (ChatMedia.video(mwa) != null && frames == 0) 8 else frames
+            total += estimateMessage(mwa.message.role, mwa.message.content, images + videoFrames)
         }
         if (query.isNotEmpty() || queryImages > 0) {
             total += estimateMessage("user", query, queryImages)

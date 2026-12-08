@@ -483,6 +483,39 @@ fun SettingsScreen(
                 )
             }
 
+            // === VIDEO (server vision) ===
+            HorizontalDivider()
+            SectionHeader("Video")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Send full video")
+                    Text(
+                        if (uiState.videoNativeEnabled) "The server samples the clip itself — best detail, slower first token"
+                        else "Send 8 sampled frames instead — much faster",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = uiState.videoNativeEnabled,
+                    onCheckedChange = { viewModel.setVideoNativeEnabled(it) },
+                )
+            }
+            var videoFpsValue by remember(uiState.videoFps) { mutableFloatStateOf(uiState.videoFps) }
+            ParamSlider(
+                label = "Server video fps: %.1f".format(videoFpsValue),
+                description = "Must match --video-fps on the engine (default 2). Used to estimate prompt cost.",
+                value = videoFpsValue,
+                onValueChange = { videoFpsValue = it },
+                onValueChangeFinished = { viewModel.setVideoFps(videoFpsValue) },
+                valueRange = 1f..4f,
+                steps = 5,
+            )
+
             // === TOOLS (Standard) ===
             SectionHeader("Tools")
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {

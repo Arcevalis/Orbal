@@ -66,6 +66,9 @@ class SettingsRepository(
         const val KEY_REMOTE_BASE_URL = "remote_base_url"
         const val KEY_REMOTE_API_KEY = "remote_api_key"
         const val KEY_REMOTE_MODEL_ID = "remote_model_id"
+        // --- Video over the local server ---
+        const val KEY_VIDEO_NATIVE_ENABLED = "video_native_enabled"
+        const val KEY_VIDEO_FPS = "video_fps"
         const val DEFAULT_REMOTE_ENABLED = false
         const val DEFAULT_REMOTE_BASE_URL = "http://10.0.2.2:1234/v1" // emulator host loopback; for physical device use 192.168.x.x:1234/v1
         // --- Tools (Standard) ---
@@ -85,6 +88,9 @@ class SettingsRepository(
         const val DEFAULT_COMPACTION_THRESHOLD = 0.85f
         const val DEFAULT_COMPACTION_KEEP_RECENT = 10
         const val DEFAULT_REMOTE_MODEL_ID = ""
+        const val DEFAULT_VIDEO_NATIVE_ENABLED = true
+        // Must match the server's --video-fps; used only to estimate prompt cost.
+        const val DEFAULT_VIDEO_FPS = 2.0f
         const val DEFAULT_TEMPERATURE = 0.7f
         const val DEFAULT_MAX_TOKENS = 0 // 0 = unlimited: no max_tokens sent, model generates to EOS/context
         const val DEFAULT_CONTEXT_SIZE = 4096
@@ -298,6 +304,16 @@ class SettingsRepository(
 
     val isRemoteConfigured: Boolean
         get() = remoteEnabled && remoteBaseUrl.isNotBlank() && remoteModelId.isNotBlank()
+
+    /** Send the video file itself so the server samples it (best detail, slow prefill). */
+    var videoNativeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VIDEO_NATIVE_ENABLED, DEFAULT_VIDEO_NATIVE_ENABLED)
+        set(value) = prefs.edit().putBoolean(KEY_VIDEO_NATIVE_ENABLED, value).apply()
+
+    /** Frames per second the server samples; must match --video-fps on the engine. */
+    var videoFps: Float
+        get() = prefs.getFloat(KEY_VIDEO_FPS, DEFAULT_VIDEO_FPS).coerceIn(1f, 8f)
+        set(value) = prefs.edit().putFloat(KEY_VIDEO_FPS, value.coerceIn(1f, 8f)).apply()
 
     // --- Tools ---
     var toolsEnabled: Boolean

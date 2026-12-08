@@ -17,7 +17,7 @@ import me.fss.orbal.data.local.entities.ModelInfo
 
 @Database(
     entities = [Conversation::class, Message::class, ModelInfo::class, KnowledgeDocument::class, KnowledgeChunk::class, MessageAttachment::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class ChatDatabase : RoomDatabase() {

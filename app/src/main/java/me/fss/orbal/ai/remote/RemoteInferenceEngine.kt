@@ -47,6 +47,7 @@ class RemoteInferenceEngine(
     ) = generateResponse(
         query = query,
         queryImageDataUrls = emptyList(),
+        queryVideo = null,
         conversationHistory = conversationHistory,
         conversationHistoryImageDataUrls = emptyList(),
         systemPrompt = systemPrompt,
@@ -70,6 +71,7 @@ class RemoteInferenceEngine(
     ) = generateResponse(
         query = query,
         queryImageDataUrls = queryImageDataUrls,
+        queryVideo = null,
         conversationHistory = conversationHistory,
         conversationHistoryImageDataUrls = conversationHistoryImageDataUrls,
         systemPrompt = systemPrompt,
@@ -87,6 +89,7 @@ class RemoteInferenceEngine(
     fun generateResponse(
         query: String,
         queryImageDataUrls: List<String> = emptyList(),
+        queryVideo: VideoUpload? = null,
         conversationHistory: List<Pair<String, String>> = emptyList(),
         conversationHistoryImageDataUrls: List<List<String>> = emptyList(),
         systemPrompt: String = "",
@@ -125,7 +128,12 @@ class RemoteInferenceEngine(
                             baseMessages += ChatRoleMessage(role = role, content = MessageContent.Text(content))
                         }
                     }
-                    if (queryImageDataUrls.isNotEmpty()) {
+                    if (queryVideo != null) {
+                        // The server samples the clip itself; images can ride along.
+                        baseMessages += ChatRoleMessage.userWithVideo(
+                            query, queryVideo.dataUrlPrefix, queryImageDataUrls
+                        )
+                    } else if (queryImageDataUrls.isNotEmpty()) {
                         baseMessages += ChatRoleMessage.userWithImages(query, queryImageDataUrls)
                     } else {
                         baseMessages += ChatRoleMessage.user(query)
@@ -158,6 +166,7 @@ class RemoteInferenceEngine(
                                 minP = settingsRepository.minP,
                                 maxTokens = settingsRepository.maxTokens.takeIf { it > 0 },
                                 repeatPenalty = settingsRepository.repeatPenalty,
+                                videoUpload = queryVideo,
                             ).collect { event ->
                                 when (event) {
                                     is LmStudioClient.StreamEvent.Content -> {
@@ -260,6 +269,7 @@ class RemoteInferenceEngine(
                                 minP = settingsRepository.minP,
                                 maxTokens = settingsRepository.maxTokens.takeIf { it > 0 },
                                 repeatPenalty = settingsRepository.repeatPenalty,
+                                videoUpload = queryVideo,
                             ).collect { event ->
                                 when (event) {
                                     is LmStudioClient.StreamEvent.Content -> {

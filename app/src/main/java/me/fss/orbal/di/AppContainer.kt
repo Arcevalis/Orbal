@@ -111,12 +111,22 @@ class AppContainer(private val appContext: Context) {
         }
     }
 
+    private val MIGRATION_5_6 = object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `kind` TEXT NOT NULL DEFAULT 'image'")
+            db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `durationMs` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `parentId` TEXT")
+            db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `timestampMs` INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE `message_attachments` ADD COLUMN `posterPath` TEXT")
+        }
+    }
+
     val chatDatabase: ChatDatabase by lazy {
         Room.databaseBuilder(
             appContext,
             ChatDatabase::class.java,
             "orbal_database"
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
             .fallbackToDestructiveMigration()
             .fallbackToDestructiveMigrationOnDowngrade()
             .build()
@@ -133,7 +143,7 @@ class AppContainer(private val appContext: Context) {
     // --- Repositories / Services ---
 
     val chatRepository: ChatRepository by lazy {
-        ChatRepository(conversationDao, messageDao, messageAttachmentDao, modelDao)
+        ChatRepository(chatDatabase, conversationDao, messageDao, messageAttachmentDao, modelDao)
     }
 
     val retrievalService: RetrievalService by lazy {

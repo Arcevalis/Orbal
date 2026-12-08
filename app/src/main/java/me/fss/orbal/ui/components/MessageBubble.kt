@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
@@ -31,8 +33,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.PlayArrow
 import coil.compose.AsyncImage
 import me.fss.orbal.data.local.entities.MessageAttachment
+import me.fss.orbal.utils.ChatMedia
 import java.io.File
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -49,6 +56,9 @@ fun MessageBubble(
     attachments: List<MessageAttachment> = emptyList(),
     reasoningContent: String? = null,
     onImageClick: ((String) -> Unit)? = null,
+    onOpenVideo: ((MessageAttachment) -> Unit)? = null,
+    playingVideoId: String? = null,
+    onPlayVideo: ((MessageAttachment) -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
     onSpeak: (() -> Unit)? = null,
     onStopSpeaking: (() -> Unit)? = null,
@@ -58,6 +68,10 @@ fun MessageBubble(
 ) {
     val screenWidth = LocalConfiguration.current.screenWidthDp.dp
     val maxWidth = screenWidth * 0.85f
+    // Frames are an internal representation used for history/fallback, never shown.
+    val shownAttachments = attachments.filter { it.kind != MessageAttachment.KIND_VIDEO_FRAME }
+    val videoAttachment = shownAttachments.firstOrNull { it.kind == MessageAttachment.KIND_VIDEO }
+    val imageAttachments = shownAttachments.filter { it.kind == MessageAttachment.KIND_IMAGE }
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -89,25 +103,116 @@ fun MessageBubble(
                     ThinkingBlock(reasoning = reasoningContent, isStreaming = false)
                     Spacer(modifier = Modifier.height(8.dp))
                 }
+                // Video attachment — plays inline in the bubble; the ↗ button hands it
+                // to an external player, long-press opens the message actions.
+                if (videoAttachment != null) {
+                    val isPlaying = playingVideoId == videoAttachment.id
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (isPlaying) 220.dp else 180.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black)
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { onPlayVideo?.invoke(videoAttachment) },
+                                onLongClick = { onLongPress?.invoke() }
+                            )
+                    ) {
+                        if (isPlaying) {
+                            InlineVideoPlayer(
+                                file = File(videoAttachment.localPath),
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            IconButton(
+                                onClick = { onPlayVideo?.invoke(videoAttachment) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .size(30.dp)
+                                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Stop video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else {
+                            AsyncImage(
+                                model = File(videoAttachment.posterPath ?: videoAttachment.localPath),
+                                contentDescription = "Video",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(52.dp)
+                                    .background(Color.Black.copy(alpha = 0.5f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "Play video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { onOpenVideo?.invoke(videoAttachment) },
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(6.dp)
+                                    .size(30.dp)
+                                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = "Open in another app",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(6.dp)
+                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = ChatMedia.formatDuration(videoAttachment.durationMs),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                    if (content.isNotBlank() || imageAttachments.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                }
                 // Image attachments — show grid before text
-                if (attachments.isNotEmpty()) {
+                if (imageAttachments.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         // Simple responsive grid: 1 image full width, 2+ in 2 columns
-                        val columns = if (attachments.size == 1) 1 else 2
+                        val columns = if (imageAttachments.size == 1) 1 else 2
                         // For 1 column, height ~200dp; for 2 columns, ~120dp each
-                        attachments.chunked(columns).forEach { row ->
+                        imageAttachments.chunked(columns).forEach { row ->
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 row.forEach { att ->
-                                    val file = File(att.localPath)
                                     AsyncImage(
-                                        model = file,
+                                        model = File(att.localPath),
                                         contentDescription = "Image ${att.width}x${att.height}",
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(if (attachments.size == 1) 200.dp else 120.dp)
+                                            .height(if (imageAttachments.size == 1) 200.dp else 120.dp)
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable(
                                                 interactionSource = remember { MutableInteractionSource() },
@@ -145,8 +250,8 @@ fun MessageBubble(
                             )
                         }
                     }
-                } else if (attachments.isNotEmpty()) {
-                    // Image-only message fallback — already shown images
+                } else if (shownAttachments.isNotEmpty()) {
+                    // Media-only message fallback — already shown above
                 } else {
                     // Empty content case (should not happen) — show placeholder
                     Text(

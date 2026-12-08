@@ -68,6 +68,8 @@ data class SettingsUiState(
     val remoteApiKey: String = "",
     val remoteModelId: String = "",
     val remoteModels: List<String> = emptyList(),
+    val videoNativeEnabled: Boolean = SettingsRepository.DEFAULT_VIDEO_NATIVE_ENABLED,
+    val videoFps: Float = SettingsRepository.DEFAULT_VIDEO_FPS,
     val remoteStatus: String? = null,
     val isFetchingRemoteModels: Boolean = false,
     // Tools (Standard)
@@ -153,6 +155,8 @@ class SettingsViewModel(
             remoteBaseUrl = settingsRepository.remoteBaseUrl,
             remoteApiKey = settingsRepository.remoteApiKey,
             remoteModelId = settingsRepository.remoteModelId,
+            videoNativeEnabled = settingsRepository.videoNativeEnabled,
+            videoFps = settingsRepository.videoFps,
             toolsEnabled = settingsRepository.toolsEnabled,
             enabledTools = settingsRepository.enabledTools,
             maxToolCalls = settingsRepository.maxToolCalls,
@@ -398,6 +402,17 @@ class SettingsViewModel(
             chatRepository.deleteAllConversations()
             Toast.makeText(application, "All chats cleared", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // --- Video ---
+    fun setVideoNativeEnabled(enabled: Boolean) {
+        settingsRepository.videoNativeEnabled = enabled
+        _uiState.update { it.copy(videoNativeEnabled = enabled) }
+    }
+
+    fun setVideoFps(value: Float) {
+        settingsRepository.videoFps = value
+        _uiState.update { it.copy(videoFps = value.coerceIn(1f, 8f)) }
     }
 
     // --- Remote LM Studio ---
