@@ -8,14 +8,15 @@ Changelog: https://github.com/Arcevalis/Orbal/releases
 
 AutoName: Orbal
 Description: |-
-    Private AI for Android — on-device or your own server.
+    Private AI for Android, on-device or on your own server.
 
-    Run any GGUF locally via llama.cpp with no cloud, no account — or
-    flip Remote Model and point Orbal at your own LM Studio / Ollama /
-    vLLM server (OpenAI-compatible) on your local network.
+    Run any GGUF locally via llama.cpp with no cloud and no account, or
+    flip Remote Model and point Orbal at your own LM Studio, Ollama or
+    llama.cpp server (OpenAI-compatible) on your local network.
 
-    Features: Vulkan GPU + CPU dispatch, streaming chat, vision (camera +
-    gallery, 4×1024 JPEG), tools (clock, calculator, web search, URL
+    Features: Vulkan GPU and CPU dispatch, streaming chat, images
+    (camera and gallery, 4x1024 JPEG), video (pick or record, sampled
+    frames, inline playback), tools (clock, calculator, web search, URL
     read, knowledge-base RAG), auto-compaction with server context
     awareness, queued follow-ups, Material 3 theming, 13 fonts,
     biometric lock.

@@ -478,7 +478,7 @@ class ChatViewModel(
         val note = if (frames.isNotEmpty()) {
             ChatMedia.frameNote(video.durationMs, frames.map { it.timestampMs }, historical = false)
         } else {
-            "[video ${ChatMedia.formatDuration(video.durationMs)} attached — frames unavailable]"
+            "[video ${ChatMedia.formatDuration(video.durationMs)} attached, frames unavailable]"
         }
         return QueryMedia(images + frameUrls, null, note, video.durationMs)
     }

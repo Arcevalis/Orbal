@@ -30,7 +30,7 @@ object ChatMedia {
         val lead = if (historical) "video ${formatDuration(durationMs)} earlier in this chat"
         else "video ${formatDuration(durationMs)}"
         val list = timestampsMs.joinToString(", ") { formatTimestamp(it) }
-        return "[$lead — frames at $list]"
+        return "[$lead, frames at $list]"
     }
 
     fun formatDuration(ms: Long): String {
